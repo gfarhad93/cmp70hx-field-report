@@ -1,47 +1,47 @@
-# Все замеры и методология
+# All measurements and how we took them
 
-Стенд: 3 × CMP 70HX 8 ГБ (x1 Gen1), i5-3570 4C/4T, 16 ГБ DDR3, Ubuntu 24.04,
-драйвер 610.43.03 open, анлок compute-only на всех трёх картах.
+Rig: 3 × CMP 70HX 8 GB on x1 Gen1 risers, i5-3570 (4C/4T), 16 GB DDR3, Ubuntu 24.04,
+driver 610.43.03 open, compute-only unlock on all three cards.
 
-Все числа — медианы реальных прогонов на этом железе. Где указано «прогрев» — модель уже
-в VRAM, кэши горячие.
+Numbers are medians of real runs on this hardware. Where it says warm, the model is already in
+VRAM and the caches are hot.
 
-## 1. Математика
+## 1. Raw math
 
-torch 2.11.0+cu128, матрицы 4096³, 15 итераций после 5 прогревочных.
+torch 2.11.0+cu128, 4096³ matrices, 15 iterations after 5 warmup runs.
 
-| Тест | Залочено | Разлочено | × |
-|---|---:|---:|---:|
-| fp16 matmul | 1.40 TFLOP/s | **34.52 / 34.60 / 34.53** | 24.6 |
-| bf16 matmul | 1.40 | 37.75 | 27.0 |
-| fp32 matmul | 0.37 | — | — |
-| cudnn conv3×3, 320ch, 128² | — | 32.0 TFLOP/s | — |
-| SM на карту | 30 | 30 | — |
+| Test | Locked | Unlocked |
+|---|---:|---:|
+| fp16 matmul | 1.40 TFLOP/s | **34.52 / 34.60 / 34.53** |
+| bf16 matmul | 1.40 | 37.75 |
+| fp32 matmul | 0.37 | — |
+| cudnn conv3×3, 320ch, 128² | — | 32.0 TFLOP/s |
+| SM per card | 30 | 30 |
 
-Разброс между картами 34.5–34.7 — карты идентичны.
+Spread between cards is 0.08 TFLOP/s, so they are effectively identical.
 
-## 2. LLM (llama.cpp b12648, CUDA 12.8)
+## 2. LLM, llama.cpp b12648 with CUDA 12.8
 
-### Qwen3.5-9B Q4_K_M (5.28 ГиБ), одна карта
+### Qwen3.5-9B Q4_K_M (5.28 GiB), one card
 
-| тест | залочено | разлочено | × |
-|---|---:|---:|---:|
-| pp512 | 173.3 | **1580.8** | 9.1 |
-| pp2048 | 171.6 | — | — |
-| pp4096 | 168.7 | **1547.0** | 9.2 |
-| pp8192 | 163.1 | — | — |
-| tg128 | 15.01 | **51.55** | 3.4 |
-| tg128 @ depth 4096 | 14.82 | — | — |
-| пик мощности | 80.8 Вт | 146.9 Вт | 1.8 |
+| Test | Locked | Unlocked |
+|---|---:|---:|
+| pp512 | 173.3 | **1580.8** |
+| pp2048 | 171.6 | — |
+| pp4096 | 168.7 | **1547.0** |
+| pp8192 | 163.1 | — |
+| tg128 | 15.01 | **51.55** |
+| tg128 at depth 4096 | 14.82 | — |
+| peak power | 80.8 W | 146.9 W |
 
-### Qwen3.5-4B Q4_0 (2.40 ГиБ)
+### Qwen3.5-4B Q4_0 (2.40 GiB)
 
-| тест | залочено | разлочено |
+| Test | Locked | Unlocked |
 |---|---:|---:|
 | pp512 | 313.8 | **2703.5** |
 | tg128 | 34.54 | **71.25** |
 
-### MoE Qwen3.6-35B-A3B IQ3_XXS (12.29 ГиБ) — две карты, гибрид GDN
+### MoE Qwen3.6-35B-A3B IQ3_XXS (12.29 GiB), two cards, hybrid GDN
 
 ```
 -dev CUDA0,CUDA1 -sm layer -ts 1/1 -ngl 99
@@ -49,155 +49,175 @@ pp512   1549 t/s
 pp2048  2066 t/s
 pp4096  2133 t/s
 tg128   57.8 t/s
-VRAM    6878 + 6750 МиБ при ctx 32768; 6636 + 6508 при ctx 8192
+VRAM    6878 + 6750 MiB at ctx 32768, 6636 + 6508 at ctx 8192
 ```
 
-### MoE Qwen3-30B-A3B Q3_K_S (13.29 ГиБ) — две карты, стандартный attention
+### MoE Qwen3-30B-A3B Q3_K_S (13.29 GiB), two cards, plain attention
 
 ```
 -dev CUDA0,CUDA2 -ts 0.9,1.1 -c 8192 -fa on -ctk q8_0 -ctv q8_0
-загрузка      147 с
-префилл       155 t/s (129 токенов за 831 мс)
-генерация     52 t/s (19.1 мс/токен)
-TTFT ход 1    1090 мс (холодный префилл системного промпта)
-TTFT далее    84–112 мс (prefix cache)
-VRAM          7668 + 7118 МиБ
+load          147 s
+prefill       155 t/s (129 tokens in 831 ms)
+generation    52 t/s (19.1 ms per token)
+TTFT turn 1   1090 ms, cold prefill of the system prompt
+TTFT after    84-112 ms, prefix cache
+VRAM          7668 + 7118 MiB
 ```
 
-### Потолок контекста (одна карта, 8 ГБ)
+The `-ts 0.9,1.1` split is not cosmetic. Card 0 already holds about 1.3 GB of torch context
+from the voice service, so an even split runs out of memory during KV allocation.
 
-| Модель | ctx | VRAM |
+### Context ceiling, one card, 8 GB
+
+| Model | ctx | VRAM |
 |---|---:|---:|
-| Qwen3.5-9B Q4_K_M + KV q8_0 | 32K | 5829 МиБ |
-| | 64K | 6533 МиБ |
-| | 96K | 7237 МиБ |
+| Qwen3.5-9B Q4_K_M, KV q8_0 | 32K | 5829 MiB |
+| | 64K | 6533 MiB |
+| | 96K | 7237 MiB |
 | | 128K | OOM |
 
-## 3. Диффузия (ComfyUI, карта 2)
+## 3. Diffusion, ComfyUI on card 2
 
-### SDXL base 1.0 fp16, 1024², 25 шагов
+### SDXL base 1.0 fp16, 1024², 25 steps
 
-| | Залочено | Разлочено |
+| | Locked | Unlocked |
 |---|---:|---:|
-| «с нуля» (включая загрузку 6.9 ГБ) | 285.4 / 290.6 с | 58.2 / 60.1 с |
-| прогрев | ≈245 с (оценка) | **14.0–18.0 с** |
-| 512², прогрев | — | 5.3–6.0 с |
-| пик VRAM | 7583 МиБ | 5154–7060 МиБ |
-| пик мощности / темп. | 72 Вт / 40 °C | 160–171 Вт / 50 °C |
+| cold, including the 6.9 GB load | 285.4 / 290.6 s | 58.2 / 60.1 s |
+| warm | about 245 s (estimate) | **14.0–18.0 s** |
+| 512² warm | — | 5.3–6.0 s |
+| peak VRAM | 7583 MiB | 5154–7060 MiB |
+| peak power / temp | 72 W / 40 °C | 160–171 W / 50 °C |
 
-### Влияние настроек ComfyUI (1024², 25 шагов, холодный старт)
+The gap between 5x and 17x is the fixed cost of loading 6.9 GB over a 250 MB/s bus. About 45
+seconds of every cold run is the model arriving from disk.
 
-| вариант | время |
+### ComfyUI flags, 1024², 25 steps, cold start
+
+| Variant | Time |
 |---|---:|
-| default | **54.1 с** |
-| `--use-pytorch-cross-attention` | **53.1 с** |
-| `--fast` (fp16-аккумуляция) | 105.2 с |
-| `--use-split-cross-attention` | 191.3 с |
+| default | **54.1 s** |
+| `--use-pytorch-cross-attention` | **53.1 s** |
+| `--fast` | 105.2 s |
+| `--use-split-cross-attention` | 191.3 s |
 
-### img2img, Pony Diffusion V6 XL, 1024², 24 шага, denoise 0.6
+### img2img, Pony Diffusion V6 XL, 1024², 24 steps, denoise 0.6
 
-| прогон | время |
+| Run | Time |
 |---|---:|
-| первый (загрузка модели) | 49.3 с |
-| второй | 22.1 с |
-| третий | **14.0 с** |
+| first, model load included | 49.3 s |
+| second | 22.1 s |
+| third | **14.0 s** |
 
-### Редактирование по инструкции, Qwen-Image-Edit-2511
+### Instruction-based edit, Qwen-Image-Edit-2511
 
-Рабочая конфигурация: unet **Q2_K GGUF 7.74 ГБ** + энкодер **fp8 9.38 ГБ в RAM**
-(`--lowvram`) + VAE 0.25 ГБ.
+The only configuration that worked: unet **Q2_K GGUF 7.74 GB**, text encoder **fp8 9.38 GB kept
+in RAM** (`--lowvram`), VAE 0.25 GB.
 
 ```
-1024×1024, 20 шагов, cfg 2.5 → 767 с (12.8 минуты)
+1024x1024, 20 steps, cfg 2.5 -> 767 s (12.8 minutes)
 ```
 
-### Параллельная генерация
+### Parallel generation
 
-Два независимых ComfyUI (по одному на карту), 1024²/25 шагов: 19.0 и 22.0 с
-→ ~5.5 картинок/мин против 4.3 на одной (4-ядерный CPU подъедает ~20%).
+Two independent ComfyUI instances, one per card, 1024² / 25 steps: 19.0 s and 22.0 s, so about
+5.5 images per minute against 4.3 on a single card. The 4-core CPU eats about 20%.
 
-## 4. ASR — GigaAM v3 e2e CTC (onnx-asr)
+## 4. ASR, GigaAM v3 e2e CTC via onnx-asr
 
-| Режим | 7.7 с речи | RTF |
+| Mode | 7.7 s of speech | RTF |
 |---|---:|---:|
-| CPU fp32 | 483 мс | 0.063 |
-| CPU int8 | 483 мс | 0.063 |
-| **GPU (CUDA)** | **22–25 мс** | 0.003 |
-| CPU, когда LLM работает | 1.2–1.5 с | 0.18 |
-| CPU, когда MoE занял обе карты | 6.9 с | 0.9 |
+| CPU fp32 | 483 ms | 0.063 |
+| CPU int8 | 483 ms | 0.063 |
+| **GPU, CUDA** | **22–25 ms** | 0.003 |
+| CPU while the LLM runs | 1.2–1.5 s | 0.18 |
+| CPU while a MoE owns both cards | 6.9 s | 0.9 |
 
-**Точность.** Round-trip TTS→ASR: WER ≈ 0 на 17 сэмплах (с пунктуацией и нормализацией).
-Телефонный тракт (8 кГц + G.711 µ-law, 12 фраз × 2 голоса):
+Accuracy. Round-trip TTS to ASR gave WER near zero across 17 samples, with punctuation and
+normalisation intact.
 
-| тракт | WER | WER без числительных |
+Telephony path, 8 kHz plus G.711 µ-law, 12 phrases in two voices:
+
+| Path | WER | WER excluding numerals |
 |---|---:|---:|
-| 16 кГц (микрофон) | 0.075 | 0.032 |
-| **8 кГц µ-law (телефон)** | 0.067 | **0.024** |
-| 8 кГц µ-law + шум 25 дБ | 0.067 | 0.024 |
+| 16 kHz, microphone | 0.075 | 0.032 |
+| **8 kHz µ-law, telephone** | 0.067 | **0.024** |
+| 8 kHz µ-law plus 25 dB noise | 0.067 | 0.024 |
 
-Вывод: телефонный канал GigaAM не ломает.
+The remaining "error" is a metric artefact. GigaAM writes «№ 1423» where the reference has
+«номер четырнадцать двадцать три». That is formatting, not misrecognition.
 
 ## 5. TTS
 
-| Движок | Голоса | RTF | первый чанк | Лицензия |
+| Engine | Voices | RTF | First chunk | License |
 |---|---|---:|---:|---|
-| Silero v5 | xenia, aidar, baya, eugene | **0.015** | ~100 мс | CC BY-NC-SA (некоммерч.) |
+| Silero v5 | xenia, aidar, baya, eugene | **0.015** | ~100 ms | CC BY-NC-SA, non-commercial |
 | Kokoro-82M RU | masha, sveta, dima | **0.024–0.077** | — | openrail |
-| Piper | irina, denis, dmitri, ruslan | 0.13–0.28 | 190 мс | MIT |
+| Piper | irina, denis, dmitri, ruslan | 0.13–0.28 | 190 ms | MIT |
 | TeraTTS | natasha, glados, girl_nice | 0.37–1.16 | — | — |
 | Qwen3-TTS 0.6B | serena, aiden, vivian, ono_anna | 3.1–6.5 | — | Apache-2.0 |
-| Qwen3-TTS 1.7B | те же | 3.1–8.0 | — | Apache-2.0 |
-| F5-TTS Russian | клонирование | ~0.6–0.9 | — | CC-BY-NC |
+| Qwen3-TTS 1.7B | same voices | 3.1–8.0 | — | Apache-2.0 |
+| F5-TTS Russian | cloning from a reference | ~0.6–0.9 | — | CC-BY-NC |
 
-RTF замерен на одной фразе (5–8 с аудио). Kokoro и Silero — на GPU, Piper и TeraTTS — CPU.
+RTF is synthesis time divided by audio length on one 5 to 8 second phrase. Silero and Kokoro
+ran on GPU, Piper and TeraTTS on CPU. Through the whole service, including text normalisation
+and HTTP, Silero measured 0.12–0.15 and Kokoro 0.077–0.095.
 
-## 6. Голосовой агент (сквозные задержки)
+Only Silero v5 was good enough to keep in the pipeline. See the verdict table in the main
+README for why the others were dropped.
 
-Конвейер: браузер/Telegram WebView → WebSocket PCM 16 кГц (кадры 32 мс) → VAD → GigaAM →
-LLM (Qwen3-8B или MoE 30B) → Silero/Kokoro → обратно.
+## 6. Voice agent, end to end
 
-| Метрика | Qwen3-8B | Qwen3-9B (гибрид) | MoE 30B |
+Browser or Telegram WebView sends 16 kHz PCM in 32 ms frames over a WebSocket, then VAD,
+GigaAM, the LLM, and TTS back out.
+
+| Metric | Qwen3-8B | Qwen3.5-9B hybrid | MoE 30B |
 |---|---:|---:|---:|
-| ASR | 90–130 мс | 90–130 мс | 90–130 мс |
-| TTFT | 19–112 мс | 570–900 мс | 84–112 мс |
-| **до первого звука** | **395–537 мс** | 1494 мс | ~600 мс |
-| весь ответ (30 токенов) | 615–900 мс | 1586 мс | 892–1643 мс |
+| ASR | 90–130 ms | 90–130 ms | 90–130 ms |
+| TTFT | 19–112 ms | 570–900 ms | 84–112 ms |
+| **time to first audio** | **395–537 ms** | 1494 ms | ~600 ms |
+| whole reply, 30 tokens | 615–900 ms | 1586 ms | 892–1643 ms |
 
-Эндпоинтинг: 380 мс тишины, 700 мс если распознанный текст не закончен по пунктуации.
+Endpointing: 380 ms of silence, or 700 ms when the recognised text does not end with
+punctuation. The longer window stopped us from cutting people off mid-sentence.
 
-### Параллельность (одновременные ходы, реальные запросы)
+### Concurrency, real simultaneous turns
 
-| Конфигурация | Одновременных | 1-й звук | Пропускная |
+| Setup | Concurrent | Time to first audio | Throughput |
 |---|---:|---:|---:|
-| 1 карта, 4 слота | 4 | 1.15 с | 2.27 хода/с |
-| 2 карты, сплит по слоям, 8 слотов | 8 | 2.10 с | 2.37 хода/с |
-| **2 экземпляра, 8 слотов** | 8 | 1.3–1.8 с | **3.37 хода/с** |
-| 2 экземпляра, 8 слотов | 12 | 1.2–2.1 с | **4.08 хода/с** |
+| 1 card, 4 slots | 4 | 1.15 s | 2.27 turns/s |
+| 2 cards, layer split, 8 slots | 8 | 2.10 s | 2.37 turns/s |
+| **2 instances, 8 slots** | 8 | 1.3–1.8 s | **3.37 turns/s** |
+| 2 instances, 8 slots | 12 | 1.2–2.1 s | **4.08 turns/s** |
 
-CPU при 12 разговорах загружен на 1.6 из 4 — упор в GPU, не в процессор.
+At 12 concurrent conversations the CPU load average was 1.6 of 4, so the GPU is the limit here.
 
-### Эмоции (hubert-large, DUSHA)
+### Emotion classification
 
-20 реальных размеченных записей: top-1 **70%**, латентность **132 мс**.
-Слабое место — recall по «angry» 2/4 (модель недооценивает злость, порог калибровать).
+hubert-large fine-tuned on DUSHA, 20 real labelled recordings: top-1 accuracy **70%**, latency
+**132 ms**. Recall on "angry" was 2 of 4, meaning the model under-reports irritation. For an
+escalation trigger you would want to calibrate the threshold on your own recordings rather
+than use the argmax.
 
-## 7. Скорость диска и загрузки моделей (x1 Gen1 = 250 МБ/с)
+## 7. Load times over x1
 
-| Что | Время |
+| What | Time |
 |---|---:|
-| Модель 5.3 ГБ (9B Q4) | ~20 с |
-| Модель 6.9 ГБ (SDXL fp16) | ~45 с |
-| Модель 13.3 ГБ (MoE 30B) | ~100 с (плюс инициализация, суммарно 147 с) |
+| 5.3 GB model, 9B Q4 | about 20 s |
+| 6.9 GB model, SDXL fp16 | about 45 s |
+| 13.3 GB model, MoE 30B | about 100 s, 147 s including initialisation |
 
-## Методология
+## Methodology
 
-- LLM: `llama-bench` (pp512/2048/4096/8192, tg128, `-r 3`) и `llama-server` для TTFT
-  (из лога `prompt eval time`, и через SSE до первого токена).
-- Матмул: torch, 15 итераций после прогрева, синхронизация на нужном устройстве
-  (`torch.cuda.synchronize(dev)` — иначе получаются фантастические TFLOP/s).
-- Диффузия: ComfyUI API, фиксированный seed (ComfyUI кеширует идентичные задачи —
-  без смены seed замер врёт).
-- ASR: `onnx-asr`, один и тот же wav на разных провайдерах; WER — по словам после
-  нормализации (numbers are formatted as digits by the model — это не ошибка).
-- TTS: одна фраза, RTF = время синтеза / длительность аудио.
-- Питание/температура: `nvidia-smi --query-gpu` в фоне, пик за прогон.
+- LLM throughput: `llama-bench` with `pp512/2048/4096/8192` and `tg128`, three repetitions.
+  TTFT was read from the server's `prompt eval time` line and cross-checked against SSE
+  first-token timing from a client.
+- Matmul: torch, 15 iterations after warmup, with `torch.cuda.synchronize(dev)` on the right
+  device. Without that sync you get fantasy numbers in the thousands of TFLOP/s.
+- Diffusion: ComfyUI API with a fixed seed, and a different seed for each new run. ComfyUI
+  caches identical jobs, so repeating a prompt without changing the seed measures the cache,
+  not the card.
+- ASR: onnx-asr, the same wav through each provider. WER counted over words after
+  normalisation.
+- TTS: one phrase per engine, RTF as synthesis time over audio duration.
+- Power and temperature: `nvidia-smi --query-gpu` sampled once a second in the background,
+  reporting the peak of each run.

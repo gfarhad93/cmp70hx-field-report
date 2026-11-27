@@ -1,110 +1,117 @@
-# Грабли и решения
+# Problems we hit and how we fixed them
 
-Собрано по ходу проекта: каждая проблема реально встретилась, каждое решение проверено.
+Every item below actually happened during the project, and every fix was tested.
 
-## Драйвер и разблокировка
+## Driver and unlock
 
-**1. Secure Boot → `lockdown=integrity` → `mmap(resource0)` возвращает `EPERM`.**
-Установщик не может прочитать регистры GPU. Подпись модуля этим не лечится.
-Решение: выключить Secure Boot в BIOS.
+**1. Secure Boot puts the kernel in lockdown, and `mmap(resource0)` returns `EPERM`.** The
+installer cannot read GPU registers. Signing modules does not help. Fix: disable Secure Boot in
+the BIOS.
 
-**2. MOK-менеджер не появляется с первого раза.** `mokutil --import` проходит, а синего
-экрана при загрузке нет, ключ не зачисляется. Со второго раза обычно появляется.
+**2. The MOK manager does not always appear.** `mokutil --import` succeeds, the blue screen
+does not show up, the key stays out of the list. It worked on the second boot.
 
-**3. Nouveau захватывает карты после удаления пакетов nvidia.** `modprobe nvidia` →
-`No such device`. Файл `nvidia-installer-disable-nouveau.conf` от `.run` оказался пустым.
-Решение: прописать blacklist вручную + `update-initramfs -u`.
+**3. Nouveau grabs the cards after purging the distro nvidia packages.** `modprobe nvidia`
+returns `No such device`. The blacklist file written by the `.run` turned out to be **empty**.
+Fix: write the blacklist by hand and rebuild the initramfs.
 
-**4. Активатор падает на второй стадии: `Module nvidia is in use`.** При загрузке системы
-`nvidia-smi` из самого активатора ещё держит модуль. Решение: обёртка с ретраями
-(3 попытки по 15 с) — иначе юнит в состоянии failed, а зависящий от него стенд не стартует.
+**4. The activator dies on its second stage with `Module nvidia is in use`.** At boot, the
+`nvidia-smi` call from the activator itself still holds the module. Fix: wrap activation in a
+retry loop, three attempts 15 s apart. Without it the unit ends up failed and everything that
+depends on it never starts.
 
-**5. `cmp70hx.py install` отказывается обновлять конфиг** («Installation exists»).
-Решение: `touch /etc/cmp70hx.disabled` → ребут → `uninstall` → `install` с новым build → `apply`.
+**5. `cmp70hx.py install` refuses to update the config** with `Installation exists`. Fix:
+`touch /etc/cmp70hx.disabled`, reboot, `uninstall`, then `install` with the new build and
+`apply`.
 
-**6. Обновление ядра ломает всё** (и патченный, и штатный модуль собраны под конкретное ядро).
-Решение: `apt-mark hold linux-image-* linux-headers-* linux-modules-extra-<ver>`.
+**6. A kernel upgrade breaks the whole stack.** Both the patched and the stock module are built
+for one specific kernel. Fix: `apt-mark hold linux-image-* linux-headers-* linux-modules-extra-<ver>`.
 
-## GPU и память
+## GPU and memory
 
-**7. OOM при загрузке модели «на две карты».** `-dev CUDA0,CUDA1` в `llama-bench`
-(через запятую) не сплитит; нужен `-dev CUDA0/CUDA1` (через слэш) + `-sm layer -ts 1/1`.
-В `llama-server`, наоборот, устройства через запятую.
+**7. OOM when loading a model "across two cards".** In `llama-bench`, devices are separated by
+a slash (`-dev CUDA0/CUDA1`) together with `-sm layer -ts 1/1`. In `llama-server` they are
+comma-separated. Mixing the two silently loads everything on one device.
 
-**8. Модель не делится по слоям вообще.** Loop-архитектура (Inkling-2-Mini) переиспользует
-одни и те же слои — делить нечего, всё грузится на одно устройство. `-sm row` на CUDA
-недоступен (`device does not support split buffers`). Итог: 26B в 8 ГБ не запустить.
+**8. Some models cannot be split at all.** A loop architecture (Inkling-2-Mini) reuses the same
+layers, so there is nothing to distribute and everything lands on one device. `-sm row` is
+unavailable on CUDA (`device does not support split buffers`). A 26B model on 8 GB therefore
+cannot run.
 
-**9. `device_map` в diffusers принимает только строку.** Для pre-quantized bnb-модели
-`"balanced"` кладёт всё на одну карту → OOM; `max_memory` игнорируется; отключение
-`_caching_allocator_warmup` не помогает. Сплита 4-битных моделей по картам нет.
+**9. `device_map` in diffusers only accepts a string.** For pre-quantised bnb models,
+`"balanced"` puts everything on one card and OOMs. `max_memory` is ignored, and disabling
+`_caching_allocator_warmup` does not help either. There is no layer split for 4-bit models.
 
-**10. Слишком щедрый `-ts` даёт OOM даже при «правильной» сумме.** Стенд сам занимает
-~1.3 ГБ на карте 0 (CUDA-контекст torch). Пропорция `0.9,1.1` вместо `1,1` решила вопрос.
+**10. A generous `-ts` OOMs even when the arithmetic looks right.** The service itself holds
+about 1.3 GB of torch context on card 0. Splitting 0.9 / 1.1 instead of 1 / 1 fixed it.
 
 ## llama.cpp
 
-**11. `/v1/chat/completions` стоит +560 мс на запрос** (рендер шаблона на слабом CPU).
-Решение: `/apply-template` → `/completion`.
+**11. `/v1/chat/completions` costs 560 ms per request** because of template rendering on a slow
+CPU. Fix: `/apply-template` then `/completion`.
 
-**12. `--parallel 2` ломает переиспользование префикса.** Запросы попадают в разные слоты,
-кэш промахивается. Для одиночного пользователя — `--parallel 1`; для параллельных
-диалогов — `--parallel N` по числу диалогов и стабильный префикс.
+**12. `--parallel 2` breaks prefix reuse.** Requests land on different slots and the cache
+misses. For a single user, `--parallel 1`; for concurrent conversations, `--parallel N` with a
+stable prefix.
 
-**13. Гибридные модели платят ~570 мс фиксированно** на каждый запрос (не зависит от длины
-промпта). Решение: плотная модель для realtime.
+**13. Hybrid models pay a flat 570 ms per request.** Not a bug you can tune around. Fix: use a
+dense model when latency matters.
 
-**14. `llama-server` в b12648 не поддерживает GGUF в vLLM** — но это про vLLM: он вообще
-не умеет GGUF (`Unknown quantization method: gguf`).
+**14. vLLM does not read GGUF at all.** It answers `Unknown quantization method: gguf`.
 
-## ASR / TTS
+## ASR and TTS
 
-**15. `onnxruntime-gpu` молча работает на CPU**, если в `LD_LIBRARY_PATH` нет библиотек из
-pip-пакетов `nvidia-*`. В логах только предупреждение, пайплайн работает, но в 20 раз
-медленнее. Проверять `providers` и фактическое время.
+**15. `onnxruntime-gpu` silently runs on the CPU** when `LD_LIBRARY_PATH` lacks the pip
+`nvidia-*` libraries. The only trace is a warning, and the pipeline is 20 times slower. Check
+the provider list and the actual timing.
 
-**16. Версии onnxruntime привязаны к CUDA.** 1.32 требует CUDA 13, 1.22 — CUDA 12.
+**16. onnxruntime versions are pinned to CUDA versions.** 1.32 wants CUDA 13, 1.22 wants CUDA 12.
 
-**17. `torchaudio` не из той сборки** → `Could not load library … _torchaudio.so` (нужен
-`libcudart.so.13`, а torch собран под cu128). Решение: `pip install torchaudio==2.11.0
---index-url https://download.pytorch.org/whl/cu128`.
+**17. `torchaudio` from the wrong index** fails with `Could not load library … _torchaudio.so`
+because it wants `libcudart.so.13` while torch is cu128. Fix: install
+`torchaudio==2.11.0` from the cu128 index.
 
-**18. Пакет `zonos` в PyPI — сквоттер** («Your Name», без кода). Ставить только из GitHub.
+**18. The PyPI package `zonos` is a squatter.** Author "Your Name", no code. Install from GitHub
+only.
 
-**19. `coqui-tts` требует пакет `trainer`, которого нет для Python 3.12.**
-`chatterbox-tts` требует `torch==2.6` + `numpy<2`, F5 — `torch 2.15`. В одном окружении
-они ломают друг друга (`torchvision::nms does not exist`) — нужен venv на каждый движок.
+**19. Engine dependencies conflict.** `coqui-tts` wants a `trainer` package that does not exist
+for Python 3.12, `chatterbox-tts` pins `torch==2.6` with `numpy<2`, F5 pulls `torch 2.15`. In
+one environment they break each other with `torchvision::nms does not exist`. Each needs its own
+virtualenv, about 6 to 7 GB and an hour per engine.
 
-## Клиент (браузер / Telegram WebView)
+## Client side, browser and Telegram WebView
 
-**20. `AudioContext` вне жеста пользователя остаётся `suspended`** (iOS) — сервер шлёт
-аудио, а звука нет. Решение: создавать и `resume()` контекст **внутри** обработчика нажатия
-плюс проиграть пустой буфер для разблокировки.
+**20. An `AudioContext` created outside a user gesture stays `suspended`**, so the server sends
+audio and nothing plays. Fix: create and `resume()` the context inside the button handler, and
+play one empty buffer to unlock it.
 
-**21. `AudioContext({sampleRate:16000})` игнорируется в Safari.** Отправляли 48 кГц,
-помеченные как 16 кГц → сервер слышал речь в 3 раза быстрее, VAD и эндпоинтинг срабатывали
-неверно. Решение: брать фактическую `ctx.sampleRate` и ресемплить (линейной интерполяцией —
-при 44100 коэффициент дробный, усреднение по целому шагу даёт NaN).
+**21. `AudioContext({sampleRate: 16000})` is ignored in Safari.** We were sending 48 kHz frames
+labelled as 16 kHz, which made speech look three times faster to the server and threw off VAD,
+endpointing and barge-in. Fix: read the real `ctx.sampleRate` and resample. Use linear
+interpolation: at 44100 the ratio is fractional and integer averaging produces NaNs.
 
-**22. Флаг «заглушённого хода» не сбрасывался** → после любого перебивания клиент
-выбрасывал всю аудио ответа («текст есть, голоса нет»). Решение: сброс при старте и
-завершении разговора + глушение по номеру хода только пока активно перебивание.
+**22. The muted-turn flag was never reset**, so after any interruption the client discarded the
+entire audio reply. That is the "text arrives, voice does not" bug. Fix: reset on connect and
+disconnect, and mute by turn only while an interruption is actually in progress.
 
-**23. Локальное перебивание срабатывало на один кадр** — эхо динамика глушило ответ.
-Решение: 350 мс речи и порог выше шумового пола ×6, плюс уведомление сервера.
+**23. Local barge-in fired on a single frame**, so speaker echo was enough to kill the answer.
+Fix: 350 ms of speech, threshold above the noise floor times six, and tell the server when you
+do interrupt.
 
-**24. Кэш WebView.** Telegram агрессивно кеширует страницу. Решение: меню-кнопку бота
-обновлять с параметром `?v=<timestamp>`.
+**24. Telegram caches the WebView page hard.** Fix: bump the bot's menu button URL with
+`?v=<timestamp>` on every deployment.
 
-## Инфраструктура
+## Infrastructure
 
-**25. `pkill -f <шаблон>` убивает собственную ssh-сессию**, если шаблон есть в командной
-строке. Использовать `pkill -x <точное имя>` или `fuser -k <порт>/tcp`.
+**25. `pkill -f <pattern>` can kill your own ssh session** when the pattern appears in the
+command line. Use `pkill -x <exact name>` or `fuser -k <port>/tcp`.
 
-**26. `sudo -S` и heredoc конфликтуют** — пароль съедается heredoc'ом. Писать скрипт в файл
-отдельным вызовом, затем `echo pass | sudo -S bash file`.
+**26. `sudo -S` and heredocs fight each other.** The password gets eaten by the heredoc. Write
+the script to a file in one call, then `echo pass | sudo -S bash file`.
 
-**27. Долгие команды с `&` держат ssh-сессию.** `setsid env … cmd > log 2>&1 </dev/null &`.
+**27. Long commands with `&` keep the ssh session open.** Use
+`setsid env … cmd > log 2>&1 </dev/null &`.
 
-**28. Wake-on-LAN не настроен, MAC не сохранён** — сервер нельзя разбудить по сети.
-Если планируется удалённое управление: сохранить MAC и включить WoL в BIOS.
+**28. Wake-on-LAN was never configured and the MAC was not saved**, so the server cannot be
+woken over the network. If remote power control matters, record the MAC and enable WoL in the
+BIOS.

@@ -1,43 +1,49 @@
-# Разблокировка CMP 70HX: процедура и грабли
+# Unlocking CMP 70HX: procedure, verification, rollback
 
-## Что именно залочено
+## What the lock actually is
 
-CMP 70HX (GA104, 8 ГБ) — майнинговая карта. NVIDIA ограничила её не архитектурно, а в
-прошивке/драйвере: **потолок issue-rate ≈ 1/32** — вычислительные инструкции выдаются
-примерно в 32 раза реже. Клоки штатные (1545/9501 МГц), питание ниже потолка (80 Вт из 220).
+CMP 70HX is GA104 with 8 GB. NVIDIA limited it in firmware and driver, not in silicon: the
+**instruction issue rate is capped at roughly 1/32**, so compute instructions are issued about
+32 times less often. Clocks are normal (1545 / 9501 MHz) and power stays well below the cap
+(80 W of 220 W).
 
-Замер «до»: fp16-матмул **1.40 TFLOP/s** при ожидаемых для 30 SM Ampere ~25–35.
+A locked card measures **1.40 TFLOP/s** in fp16 matmul, where 30 SM of Ampere should give
+25 to 35.
 
-**Что лок не ограничивает:** память (608 ГБ/с доступны) и клоки. Поэтому memory-bound
-нагрузки страдают меньше, чем compute-bound.
+Memory is not throttled. 608 GB/s is there. That is why memory-bound work suffers less than
+compute-bound work.
 
-**Что анлок не даёт:** 30 SM / 3840 ядер — это OTP-маска, а не софтовая блокировка.
-48 SM не будет никогда (подтверждено read-only снимком регистров в проекте nvlight).
+What the unlock does **not** give you: 30 SM and 3840 cores are an OTP mask. 48 SM will never
+appear, and the nvlight project proved it by reading the disable masks directly (6 GPC, of
+which GPC0 and GPC1 are fused off and one TPC is off in GPC2, leaving 15 TPC and 2 SM each).
 
-## Инструменты
+## Tooling
 
-Рекомендуемый — [Yrun00/cmp70hx-linux-unlock](https://github.com/Yrun00/cmp70hx-linux-unlock)
-(v0.2.6). Он собирает патченный `nvidia.ko` из **аутентичного** исходника NVIDIA,
-активирует по выбранным картам (гейт по BDF + PCI ID `10de:248a`), проверяет регистры
-и умеет откат.
+Our recommendation is [Yrun00/cmp70hx-linux-unlock](https://github.com/Yrun00/cmp70hx-linux-unlock)
+v0.2.6. It builds a patched `nvidia.ko` from the **official** NVIDIA source, activates only the
+cards you name (gate on BDF plus PCI ID `10de:248a`), verifies registers afterwards and can
+uninstall.
 
-Альтернативы:
-- composite-модуль из [Manglobite/inference-cmp70-tuning](https://github.com/Manglobite/inference-cmp70-tuning)
-  (патч извлечён из закрытого ForgeMiner; рабочий, но провенанс хуже);
-- [nvlight/cmp70hx-unlock](https://github.com/nvlight/cmp70hx-unlock) — UEFI-загрузчик
-  под Windows, для Linux-сервера не подходит (и там же объяснение, почему Gen2 недостижим).
+Alternatives:
 
-## Предусловия
+- the composite module from
+  [Manglobite/inference-cmp70-tuning](https://github.com/Manglobite/inference-cmp70-tuning).
+  It works, but the patch came out of a closed-source ForgeMiner binary, so provenance is worse;
+- [nvlight/cmp70hx-unlock](https://github.com/nvlight/cmp70hx-unlock) is a UEFI loader for
+  Windows and is not usable on a Linux server. It is still the best source of explanation for
+  what is locked.
 
-| Требование | Проверка |
+## Prerequisites
+
+| Requirement | How to check |
 |---|---|
-| Linux x86_64, заголовки ядра | `ls /lib/modules/$(uname -r)/build` |
-| Драйвер **610.43.03 open** | `modinfo -F license nvidia` → `Dual MIT/GPL` |
-| Secure Boot **выключен** | `mokutil --sb-state` → `SecureBoot disabled` |
-| Нет потребителей GPU | `fuser -v /dev/nvidia*` пусто |
-| Окно на перезагрузку | да |
+| kernel headers for the running kernel | `ls /lib/modules/$(uname -r)/build` |
+| driver **610.43.03 open** | `modinfo -F license nvidia` should say `Dual MIT/GPL` |
+| Secure Boot **off** | `mokutil --sb-state` should say `SecureBoot disabled` |
+| no process holding the GPU | `fuser -v /dev/nvidia*` returns nothing |
+| a reboot window | yes |
 
-## Аутентичность исходника
+## Proving the source is authentic
 
 ```bash
 curl -LO https://download.nvidia.com/XFree86/NVIDIA-kernel-module-source/NVIDIA-kernel-module-source-610.43.03.tar.xz
@@ -45,13 +51,13 @@ sha256sum NVIDIA-kernel-module-source-610.43.03.tar.xz
 # 7e118923c7a23edc36114d63273a46e3e04e9af98695a42203e7ac2dfe9fc1dc
 ```
 
-Этот же sha256 требует установщик — то есть **никаких сторонних бинарей не нужно**.
-Патч-оверлей (6 файлов, ~1263 добавленные строки) проверяем глазами: нет сети, нет
-`exec/system()`, нет записи файлов, нет аллокаций; доступ к регистрам ограничен окном
-BAR0 (`0x88000`, `0x88fe8`, `0x823800/830/834/b04`, `0x8c1c0`), все записи —
-read-modify-write с проверкой чтением и откатом при неудаче.
+That hash is what the installer expects, so no third-party binary is needed. Worth doing: read
+the patch overlay before compiling. Ours is six files, about 1263 added lines. No network
+calls, no `exec` or `system()`, no file writes, no allocations. Register access is limited to
+a known BAR0 window (`0x88000`, `0x88fe8`, `0x823800/830/834/b04`, `0x8c1c0`), and every write
+is a read-modify-write with a readback check and a restore on failure.
 
-## Установка драйвера 610.43.03 (open)
+## Installing the open driver
 
 ```bash
 sudo systemctl stop nvidia-persistenced
@@ -63,11 +69,11 @@ sudo sh NVIDIA-Linux-x86_64-610.43.03.run --silent --kernel-module-type=open \
 sudo depmod -a && sudo update-initramfs -u -k all
 ```
 
-## Сборка и активация
+## Build and activate
 
 ```bash
 python3 cmp70hx.py configure --cards 0000:01:00.0,0000:06:00.0,0000:07:00.0 \
-        --gfx "" --output host.json          # compute-only, без GFX/MME/PCIe
+        --gfx "" --output host.json          # compute only
 python3 cmp70hx.py build  --config host.json --archive kms.tar.xz --output build --jobs 4
 sudo /usr/src/linux-headers-$(uname -r)/scripts/sign-file sha256 \
      /var/lib/shim-signed/mok/MOK.priv /var/lib/shim-signed/mok/MOK.der build/nvidia.ko
@@ -78,52 +84,52 @@ sudo python3 cmp70hx.py status  --verify
 sudo systemctl enable cmp70hx-unlock.service
 ```
 
-Сборка модуля занимает ~3 минуты на 4 ядрах. Активация — несколько секунд, но требует,
-чтобы **никто не держал** `/dev/nvidia*`: останавливайте стенд/ComfyUI/persistenced.
+Compiling the module takes about three minutes on four cores. Activation takes seconds, but
+requires that nothing holds `/dev/nvidia*` at that moment. Stop the voice service, ComfyUI and
+`nvidia-persistenced` first.
 
-## Верификация
+## Verification
 
 ```bash
-modinfo -F srcversion /usr/local/lib/cmp70hx/nvidia.ko   # загруженный модуль должен совпасть
+modinfo -F srcversion /usr/local/lib/cmp70hx/nvidia.ko   # must match the loaded module
 cat /sys/module/nvidia/srcversion
-python3 -c "import torch,time; ..."                      # матмул: ожидаем 34+ TFLOP/s
+python3 scripts/check_unlock.py                          # expect 34+ TFLOP/s
 ```
 
-Регистры после активации: `0x823804=0xffffffff`, `0x82381c=0x88888888`, `0x823820=0x8`,
-`0x823830=0x3`, `0x823834=0x3`.
+Registers after activation, identical on every card: `0x823804=0xffffffff`,
+`0x82381c=0x88888888`, `0x823820=0x8`, `0x823830=0x3`, `0x823834=0x3`.
 
-## Откат
+## Rollback
 
 1. `sudo systemctl disable cmp70hx-unlock`
-2. `sudo touch /etc/cmp70hx.disabled` → перезагрузка
+2. `sudo touch /etc/cmp70hx.disabled`, then reboot
 3. `sudo python3 cmp70hx.py uninstall`
-4. Или просто вернуть штатный драйвер: `apt install nvidia-driver-580-server` (или что было).
+4. Or simply go back to the distro driver, for example `apt install nvidia-driver-580-server`.
 
-VBIOS не прошивается — «кирпич» получить нельзя. Худший сценарий: карта не инициализируется,
-лечится перезагрузкой/откатом модуля.
+The VBIOS is never written, so there is nothing to brick permanently. The worst case is a card
+that fails to initialise, which a reboot and a module rollback fix.
 
-## Четыре стены, в которые мы упёрлись
+## The four walls we hit
 
-**1. Secure Boot → `lockdown=integrity` запрещает доступ к PCI BAR.**
-Установщик читает регистры через `mmap` файла `/sys/bus/pci/devices/<bdf>/resource0`.
-При включённом Secure Boot ядро входит в lockdown, и `mmap` возвращает `EPERM`:
+**1. Secure Boot puts the kernel into `lockdown=integrity`, and userspace loses access to PCI
+BARs.** The installer reads GPU registers through `mmap` of
+`/sys/bus/pci/devices/<bdf>/resource0`. Under lockdown that returns `EPERM`:
 
 ```
 Lockdown: python3: direct PCI access is restricted
 mmap(resource0, ACCESS_READ) -> EPERM
 ```
 
-Подпись модуля (MOK) этого **не решает** — она про модули, а не про доступ к BAR.
-Лечится только выключением Secure Boot в BIOS (`Boot → Secure Boot → OS Type: Other OS`).
+Signing modules does not help here. MOK is about module signatures, not about BAR access. The
+only fix is turning Secure Boot off in the BIOS (`Boot → Secure Boot → OS Type: Other OS`).
 
-**2. MOK-менеджер не всегда показывается.** После `mokutil --import` синий экран
-MokManager при загрузке может не появиться с первого раза. Повторяйте импорт и смотрите
-на экран с первой секунды. Если не выходит — выключите Secure Boot.
+**2. The MOK manager does not always show up.** After `mokutil --import` the blue screen may
+not appear on the next boot and the key stays unenrolled. It worked on the second attempt. If
+it keeps failing, disable Secure Boot instead.
 
-**3. После удаления Ubuntu-пакетов nvidia карты захватывает nouveau.**
-`modprobe nvidia` → `No such device`, в dmesg `GPU … is already bound to nouveau`.
-Файл `nvidia-installer-disable-nouveau.conf`, который создаёт `.run`, может оказаться
-**пустым**. Лечение:
+**3. After purging the Ubuntu nvidia packages, nouveau grabs the cards.** `modprobe nvidia`
+returns `No such device` and dmesg says `GPU … is already bound to nouveau`. The
+`nvidia-installer-disable-nouveau.conf` that the `.run` writes can end up **empty**. Fix:
 
 ```bash
 sudo printf "blacklist nouveau\noptions nouveau modeset=0\n" \
@@ -132,21 +138,23 @@ sudo modprobe -r nouveau && sudo modprobe nvidia
 sudo update-initramfs -u
 ```
 
-**4. Порядок сервисов.** Голосовой стенд грузит torch и занимает `nvidia_uvm`; если он
-стартует раньше активатора, `apply` падает с `Module nvidia_uvm is in use`, а карты
-остаются залоченными. В юните стенда обязательны:
+**4. Service ordering.** Our voice bench loads torch and takes `nvidia_uvm`. If it starts
+before the activator, `apply` dies with `Module nvidia_uvm is in use` and the cards stay
+locked. The unit needs:
 
 ```ini
 Requires=cmp70hx-unlock.service
 After=network.target cmp70hx-unlock.service
 ```
 
-Мы дополнительно обернули активацию в ретраи (3 попытки по 15 с): при загрузке
-`nvidia-smi` из самого активатора иногда ещё держит модуль, когда следующая стадия
-пытается его выгрузить.
+We also wrapped activation in a retry loop of three attempts, 15 seconds apart. At boot,
+`nvidia-smi` from the activator itself sometimes still holds the module when the next stage
+tries to unload it.
 
-## Эксплуатация
+## Living with it
 
-- **Не обновлять ядро** без пересборки модуля: `apt-mark hold linux-image-* linux-headers-*`.
-- `nvidia-smi -lgc 1545` не переживает ребут — вынести в oneshot-юнит.
-- Признак «анлок отвалился»: матмул 1.4 TFLOP/s вместо 34.5.
+- Do not upgrade the kernel without rebuilding the module. `apt-mark hold linux-image-*
+  linux-headers-*`.
+- `nvidia-smi -lgc 1545` does not survive a reboot. Put it in a oneshot unit.
+- If matmul drops back to 1.4 TFLOP/s, the unlock is not applied. Check
+  `journalctl -u cmp70hx-unlock` and `/var/lib/cmp70hx/boot-result.json`.

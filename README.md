@@ -1,359 +1,353 @@
-# NVIDIA CMP 70HX в домашнем сервере: разблокировка и реальные бенчмарки
+# CMP 70HX in a home server: unlocking the compute lock and what it actually does
 
-Практический отчёт: что представляет собой майнинговая **CMP 70HX** (GA104, 8 ГБ), как
-с неё снимается программный лок производительности, какие модели на ней реально
-запускаются и с какими скоростями. Все цифры — собственные измерения на трёх картах,
-а не перепечатка спецификаций.
+We bought three NVIDIA CMP 70HX cards as cheap VRAM for local inference. This is what we
+learned: how the performance lock is removed, what runs on them, how fast, and where the
+whole idea runs into a wall.
 
-> Карты покупались как дешёвый источник VRAM для локального инференса. Ниже — честный
-> разбор: где они хороши, где бесполезны и во что упирается масштабирование.
+Every number below was measured on our own rig. Nothing is copied from a spec sheet.
 
 ---
 
-## TL;DR
+## The short version
 
-| Метрика | Залоченная карта | После разблокировки | × |
-|---|---:|---:|---:|
-| fp16 matmul (4096³) | 1.40 TFLOP/s | **34.5 TFLOP/s** | **24.6** |
-| Qwen3.5-9B prefill | 173 t/s | **1581 t/s** | 9.1 |
-| Qwen3.5-9B генерация | 15.0 t/s | **51.6 t/s** | 3.4 |
-| SDXL 1024², 25 шагов | 285 с | **14 с** (прогрев) | ~20 |
-| Голосовой агент: до первого звука | — | **537 мс** | — |
-| MoE Qwen3-30B-A3B (2 карты) | — | 155 t/s prefill, 52 t/s gen | — |
+- The lock is an **instruction issue-rate cap, roughly 1/32**. It comes off by patching the
+  open NVIDIA kernel module. No VBIOS flashing.
+- After unlocking, fp16 math goes from **1.40 to 34.5 TFLOP/s** per card, about **24x**.
+- LLM prefill gets **9x** faster, token generation **3.4x**, SDXL images about **20x**.
+- The cards are 8 GB each with a **PCIe x1 Gen1 link (250 MB/s)**. Layer splitting over that
+  link is cheap for LLMs and expensive for MoE.
+- **30 SM and 3840 cores are an OTP mask.** You will not get 48 SM. Anyone selling you an
+  unlock that promises more cores is selling nothing.
 
-**Главное:** лок — это ограничение скорости выдачи инструкций (issue-rate) примерно
-1/32, снимается патчем открытого драйвера NVIDIA. Архитектура при этом не меняется:
-карта остаётся 30 SM / 3840 ядер, 8 ГБ, ~608 ГБ/с. 48 SM не будет никогда — это OTP-маска.
+One more thing up front, because it cost us the most time: **of the seven TTS engines we
+tried, only Silero v5 was good enough to leave in the pipeline.** Everything else either
+sounded wrong to our ear or was too slow to be a conversation partner. Details in
+[TTS](#tts-seven-engines-one-keeper).
+
+| Metric | Locked | Unlocked |
+|---|---:|---:|
+| fp16 matmul, 4096³ | 1.40 TFLOP/s | **34.5 TFLOP/s** |
+| Qwen3.5-9B prefill | 173 t/s | **1581 t/s** |
+| Qwen3.5-9B generation | 15.0 t/s | **51.6 t/s** |
+| SDXL 1024², 25 steps | 285 s | **14 s** (warm) |
+| Voice agent, time to first audio | — | **537 ms** |
 
 ---
 
-## Стенд
+## The rig
 
-| Компонент | Что стоит |
+| Part | Model |
 |---|---|
-| **Материнская плата** | ASUS **P8Z77-V LX** (Z77, 2012), BIOS **2501** от 07/2014 |
-| **CPU** | Intel **Core i5-3570**, 4 ядра / 4 потока, 3.4 ГГц (Ivy Bridge) |
-| **RAM** | **16 ГБ DDR3** (в системе доступно ~15 ГиБ, часть забирает iGPU) |
-| **GPU** | 3 × **NVIDIA CMP 70HX** — GA104, 8 ГБ, PCI `10de:248a`, subsystem `10de:248a`, VBIOS `94.04.5D.00.07` |
-| **Подключение GPU** | **USB-райзеры x1 → x16** в слоты **PCIe x1** (`PCIEX1_1`, `PCIEX1_2`); третья карта также через райзер |
-| **Питание GPU** | **два дополнительных блока питания** на три карты (синхронизация старта через add2psu-реле), плюс основной БП системы |
-| **Диски** | SSD Kingston SA400 112 ГБ (система) + HDD HGST 466 ГБ (модели) |
-| **ОС** | Ubuntu 24.04.5, ядро `6.8.0-151-generic` |
-| **Драйвер** | NVIDIA **610.43.03 (open)**, собран из `.run`, модули подписаны локальным MOK |
-| **Secure Boot** | выключен (иначе `lockdown=integrity` блокирует доступ к регистрам GPU) |
+| Motherboard | ASUS **P8Z77-V LX** (Z77, 2012), BIOS **2501** from 07/2014 |
+| CPU | Intel **Core i5-3570**, 4 cores / 4 threads, 3.4 GHz |
+| RAM | **16 GB DDR3**, about 15 GiB usable, the iGPU takes a slice |
+| GPUs | 3 × **CMP 70HX**, GA104, 8 GB, PCI `10de:248a`, subsystem `10de:248a`, VBIOS `94.04.5D.00.07` |
+| GPU connection | **USB x1 to x16 risers** in the **PCIe x1 slots**; the third card also sits on a riser |
+| GPU power | **two additional power supplies** for three cards, started together through an add2psu relay, plus the main PSU for the system |
+| Storage | SSD Kingston SA400 112 GB (system) and HDD HGST 466 GB (models) |
+| OS | Ubuntu 24.04.5, kernel `6.8.0-151-generic` |
+| Driver | NVIDIA **610.43.03 open**, built from the `.run`, modules signed with a local MOK key |
+| Secure Boot | off. With it on, `lockdown=integrity` blocks GPU register access |
 
-### Что важно понимать про шину
+The 2012 board has no Above 4G Decoding, and that turns out not to matter: BAR1 on a CMP 70HX
+is only **64 MiB**, the whole BAR set is about 112 MB per card. Three cards fit below 4 GB
+without a single `BAR can't reserve` message.
 
-Все три карты работают на **PCIe x1 Gen1 = 250 МБ/с** каждая.
+### The PCIe situation
+
+All three cards train at **x1 Gen1, 250 MB/s** each:
 
 ```
-01:00.0  LnkCap: 2.5GT/s, x16   LnkSta: 2.5GT/s, x1
-06:00.0  LnkCap: 2.5GT/s, x16   LnkSta: 2.5GT/s, x1
-07:00.0  LnkCap: 2.5GT/s, x16   LnkSta: 2.5GT/s, x1
+LnkCap: 2.5GT/s, Width x16      LnkSta: 2.5GT/s, Width x1
 ```
 
-Проверяли отдельно: карта, вставленная напрямую в слот **x16**, всё равно восстанавливает
-линк как **x1** — ширину ограничивает vBIOS самой карты, а не райзер и не материнская плата.
-Поэтому «переставить карту в x16 ради скорости» смысла не имеет.
-
-Плата 2012 года не имеет **Above 4G Decoding**, но это не мешает: у CMP 70HX **BAR1 всего
-64 МиБ** (типичная особенность майнинговых карт), весь набор регионов ≈ 112 МБ на карту.
-Три карты занимают ~340 МБ адресного пространства и спокойно размещаются ниже 4 ГБ.
+We tested this properly. A card placed **directly in the x16 slot** still comes up as **x1**.
+The width limit lives in the card's vBIOS, not in the riser and not in the slot, so moving
+cards around buys nothing. The only thing a x16 slot would speed up is the initial model
+load, and that we cannot have.
 
 ---
 
-## Использованные репозитории
+## Repos we used
 
-| Репозиторий | Что взяли |
+| Repo | What we took from it |
 |---|---|
-| [Yrun00/cmp70hx-linux-unlock](https://github.com/Yrun00/cmp70hx-linux-unlock) | **основной инструмент разблокировки** для Linux: сборка патченного `nvidia.ko` из open-драйвера, активация по выбранным картам (BDF), верификация регистров, откат |
-| [Manglobite/inference-cmp70-tuning](https://github.com/Manglobite/inference-cmp70-tuning) | методика и ориентиры: что именно даёт снятие issue-rate на инференсе, как мерить, откуда брать исходник драйвера |
-| [nvlight/cmp70hx-unlock](https://github.com/nvlight/cmp70hx-unlock) | техническое объяснение лока (issue-rate 1/32, OTP-маска, 30 SM/15 TPC) и **важное отрицательное знание**: Gen2 на этой карте не достигается |
-| [alphacep/awesome-russian-speech](https://github.com/alphacep/awesome-russian-speech) | каталог русских речевых инструментов; из него взяли **ruaccent** (ударения/ё), проверили и **отвергли runorm**, нашли датасеты для оценки |
-| [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | весь LLM-инференс (сборка CUDA 12.8, nightly b12648) |
-| [comfyanonymous/ComfyUI](https://github.com/comfyanonymous/ComfyUI) + [city96/ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) | диффузия и редактирование изображений |
-| [istupakov/onnx-asr](https://github.com/istupakov/onnx-asr) + [salute-developers/GigaAM](https://github.com/salute-developers/GigaAM) | русский ASR (GigaAM v3 e2e CTC) |
-| [snakers4/silero-models](https://github.com/snakers4/silero-models) | TTS, быстрый русский синтез |
-| [rhasspy/piper](https://github.com/rhasspy/piper) | TTS на CPU (MIT-лицензия) |
-| [zaakirio/kokoro-ru](https://huggingface.co/zaakirio/kokoro-ru) | **Kokoro-82M с русским** — быстрее Silero, лицензия openrail |
-| [Den4ikAI/ruaccent](https://github.com/Den4ikAI/ruaccent) | ударения, «ё», омографы перед синтезом |
-| [QwenLM/Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) | TTS 0.6B/1.7B (Apache-2.0, лучшее качество, но медленный) |
-| [Misha24-10/F5-TTS_RUSSIAN](https://huggingface.co/Misha24-10/F5-TTS_RUSSIAN) | клонирование голоса (русский файнтюн F5) |
-| [FunAudioLLM/CosyVoice](https://github.com/FunAudioLLM/CosyVoice), [Zyphra/Zonos](https://github.com/Zyphra/Zonos) | пробовали, не завели (см. «что не сработало») |
+| [Yrun00/cmp70hx-linux-unlock](https://github.com/Yrun00/cmp70hx-linux-unlock) | the unlock itself: builds a patched `nvidia.ko` from the open driver, activates per card by BDF, verifies registers, rolls back |
+| [Manglobite/inference-cmp70-tuning](https://github.com/Manglobite/inference-cmp70-tuning) | methodology and reference numbers for the issue-rate unlock on inference workloads |
+| [nvlight/cmp70hx-unlock](https://github.com/nvlight/cmp70hx-unlock) | the explanation of what is actually locked (issue rate 1/32, OTP mask, 30 SM / 15 TPC), plus the useful negative result on Gen2 |
+| [alphacep/awesome-russian-speech](https://github.com/alphacep/awesome-russian-speech) | catalog of Russian speech tools. We kept **ruaccent**, tested and dropped **runorm** |
+| [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | all LLM inference, CUDA 12.8 build, nightly b12648 |
+| [comfyanonymous/ComfyUI](https://github.com/comfyanonymous/ComfyUI) + [city96/ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) | diffusion and image editing |
+| [istupakov/onnx-asr](https://github.com/istupakov/onnx-asr) + [salute-developers/GigaAM](https://github.com/salute-developers/GigaAM) | Russian ASR, GigaAM v3 e2e CTC |
+| [snakers4/silero-models](https://github.com/snakers4/silero-models) | TTS. The only engine that stayed |
+| [rhasspy/piper](https://github.com/rhasspy/piper) | CPU TTS, MIT licensed |
+| [zaakirio/kokoro-ru](https://huggingface.co/zaakirio/kokoro-ru) | Kokoro-82M ported to Russian |
+| [Den4ikAI/ruaccent](https://github.com/Den4ikAI/ruaccent) | stress marks, «ё», homographs before synthesis |
+| [QwenLM/Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) | TTS 0.6B and 1.7B, Apache-2.0 |
+| [Misha24-10/F5-TTS_RUSSIAN](https://huggingface.co/Misha24-10/F5-TTS_RUSSIAN) | voice cloning, Russian finetune of F5 |
 
 ---
 
-## Разблокировка: результат и цена
+## Unlocking
 
-**Исходник — аутентичный NVIDIA.** Официальный архив
-`NVIDIA-kernel-module-source-610.43.03.tar.xz` с `download.nvidia.com` имеет sha256
-`7e118923…fc1dc` — ровно тот, который требует установщик. Никаких закрытых бинарей
-майнеров не нужно.
+The source is authentic NVIDIA. `NVIDIA-kernel-module-source-610.43.03.tar.xz` from
+download.nvidia.com hashes to `7e118923…fc1dc`, which is exactly what the installer expects.
+No third-party miner binaries involved, which was the main thing we wanted to avoid.
 
-Порядок (подробно — [docs/01-unlock.md](docs/01-unlock.md)):
+Procedure in [docs/01-unlock.md](docs/01-unlock.md). In short:
 
-1. Выключить **Secure Boot** (иначе ядро входит в `lockdown=integrity` и userspace
-   не может читать регистры GPU через `resource0` — установщик падает на верификации).
-2. Поставить драйвер **610.43.03 open** из `.run` с подписью своим MOK-ключом.
-3. `cmp70hx.py configure --cards <bdf,...> --gfx ""` → `build` → `seal` → `install` → `apply`.
-4. Разрешить автозапуск: `systemctl enable cmp70hx-unlock.service`.
+1. Turn off Secure Boot. Otherwise the kernel enters lockdown and the installer cannot read
+   GPU registers through `resource0`.
+2. Install driver **610.43.03 open** from the `.run`, signing modules with your own MOK.
+3. `configure` (compute only, no GFX/MME/PCIe) → `build` → `seal` → `install` → `apply`.
+4. `systemctl enable cmp70hx-unlock.service`, and make sure nothing else touches the GPU
+   before it runs.
 
-Результат на трёх картах: **34.5 TFLOP/s fp16** каждая вместо 1.40.
-
-Регистры после активации (одинаковые на всех): `0x823804=0xffffffff`,
-`0x82381c=0x88888888`, `0x823820=0x8`, `0x823830=0x3`, `0x823834=0x3`.
+Result on three cards: **34.5 TFLOP/s fp16** each, instead of 1.40.
 
 ---
 
-## Бенчмарки
+## Benchmarks
 
-Полные таблицы и методология — [docs/02-benchmarks.md](docs/02-benchmarks.md).
-Здесь главное.
+Full tables and methodology in [docs/02-benchmarks.md](docs/02-benchmarks.md).
 
-### Математика
+### Raw math
 
-| Тест | Залочено | Разлочено |
+| Test | Locked | Unlocked |
 |---|---:|---:|
 | fp16 matmul 4096³ | 1.40 TFLOP/s | **34.5** |
 | bf16 matmul | 1.40 | 37.8 |
 | fp32 matmul | 0.37 | — |
-| cudnn conv3×3 (320ch, 128²) | — | 32.0 TFLOP/s |
-| SM на карту | 30 | 30 (не меняется) |
+| cudnn conv3×3, 320ch, 128² | — | 32.0 TFLOP/s |
+| SM per card | 30 | 30, unchanged |
 
-### LLM (llama.cpp, Q4-кванты)
+Spread across the three cards is 34.5 to 34.7, so they behave identically.
 
-| Модель | Карт | prefill | генерация | Замечание |
+### LLM
+
+llama.cpp b12648, Q4-class quants.
+
+| Model | Cards | prefill | generation | Note |
 |---|---:|---:|---:|---|
-| Qwen3-8B (dense) | 1 | 1400 t/s | **57 t/s** | TTFT **19–112 мс** — лучшее для realtime |
-| Qwen3.5-9B (гибрид GDN) | 1 | 1581 t/s | 51.6 t/s | TTFT **570–900 мс** из-за гибридных слоёв |
-| Qwen3-30B-A3B (MoE, стандартный attention) | 2 | 155 t/s | **52 t/s** | TTFT 84–112 мс с кэшем, качество 30B |
-| Qwen3.6-35B-A3B (MoE, гибрид) | 2 | 1549–2133 t/s | 57.8 t/s | быстрый prefill, но +570 мс TTFT |
+| Qwen3-8B, dense | 1 | 1400 t/s | **57 t/s** | TTFT 19–112 ms. Best for realtime |
+| Qwen3.5-9B, hybrid GDN | 1 | 1581 t/s | 51.6 t/s | TTFT 570–900 ms because of hybrid layers |
+| Qwen3-30B-A3B, MoE, plain attention | 2 | 155 t/s | **52 t/s** | 30B quality, 52 t/s, TTFT 84–112 ms cached |
+| Qwen3.6-35B-A3B, MoE, hybrid | 2 | 1549–2133 t/s | 57.8 t/s | fast prefill, still 570 ms of TTFT |
 | Qwen3.5-4B | 1 | 2703 t/s | 71.3 t/s | — |
 
-Ключевой вывод: **гибридные модели (Gated DeltaNet — Qwen3.5/3.6/3.8) в llama-server
-платят фиксированные ~570 мс на запрос** независимо от длины промпта. Плотная модель
-того же размера — 19–112 мс. Для голоса это решает.
+The finding that shaped everything else: **hybrid models (Gated DeltaNet, the Qwen3.5/3.6/3.8
+family) cost a flat ~570 ms per request in llama-server.** It does not depend on prompt
+length. A 4-token prompt and a 433-token prompt both took 568 to 572 ms. A dense model of the
+same size answered in 19 to 112 ms.
 
-Что влезает по VRAM (полезно ~7.8 ГБ на карту):
+In a voice pipeline that is the difference between a real conversation and waiting.
 
-| Модель | Квант | Размер | Карт |
+VRAM fit, with about 7.8 GB usable per card:
+
+| Model | Quant | Size | Cards |
 |---|---|---:|---:|
-| Qwen3-8B | Q4_K_M | 4.7 ГБ | 1 |
-| Qwen3.5-9B | Q4_K_M | 5.3 ГБ | 1 |
-| Qwen3-30B-A3B | Q3_K_S | 13.3 ГБ | 2 |
-| Qwen3.6-35B-A3B | IQ3_XXS | 12.3 ГБ | 2 |
-| Qwen3.8-27B (dense, гибрид) | Q4 | 17.7 ГБ | 3 |
+| Qwen3-8B | Q4_K_M | 4.7 GB | 1 |
+| Qwen3.5-9B | Q4_K_M | 5.3 GB | 1 |
+| Qwen3-30B-A3B | Q3_K_S | 13.3 GB | 2 |
+| Qwen3.6-35B-A3B | IQ3_XXS | 12.3 GB | 2 |
+| Qwen3.8-27B, dense hybrid | Q4 | 17.7 GB | 3 |
 
-### Диффузия (ComfyUI)
+### Diffusion
 
-| Задача | Модель | Время 1024² |
+ComfyUI, single card.
+
+| Task | Model | Time at 1024² |
 |---|---|---:|
-| SDXL, 25 шагов | SDXL base 1.0 fp16 | **285 с** (залочено) → **14 с** (разлочено) |
-| img2img, 24 шага, denoise 0.6 | Pony Diffusion V6 XL | **14 с** (прогрев) |
-| Редактирование по инструкции | Qwen-Image-Edit-2511 (Q2 + fp8 энкодер в RAM) | **12.8 минуты** |
-| Qwen-Image-Edit (4-бит, diffusers) | — | не поехало (см. ниже) |
+| SDXL, 25 steps | SDXL base 1.0 fp16 | 285 s locked, **14 s** unlocked |
+| img2img, 24 steps, denoise 0.6 | Pony Diffusion V6 XL | **14 s** warm |
+| Instruction-based edit | Qwen-Image-Edit-2511, Q2 plus fp8 encoder in RAM | **12.8 min** |
 
-Настройки ComfyUI, которые **вредят** на этой карте: `--fast` (в 2 раза медленнее),
-`--use-split-cross-attention` (в 3.6 раза медленнее). Лучший вариант — дефолт или
-`--use-pytorch-cross-attention`.
+Two ComfyUI flags that people recommend and that made things worse here: `--fast` doubled the
+time, `--use-split-cross-attention` made it 3.6 times slower. Default or
+`--use-pytorch-cross-attention` is what works.
 
-### ASR — GigaAM v3 e2e CTC (русский)
+### ASR
 
-| Режим | На 7.7 с речи |
+GigaAM v3 e2e CTC through onnx-asr.
+
+| Mode | 7.7 s of speech |
 |---|---:|
-| CPU fp32 / int8 | 483 мс |
-| **GPU (CUDA)** | **22–25 мс** |
-| CPU, когда LLM занят | 1.2–1.5 с |
+| CPU, fp32 or int8 | 483 ms |
+| **GPU, CUDA** | **22–25 ms** |
+| CPU while the LLM is busy | 1.2–1.5 s |
 
-Точность: round-trip TTS→ASR дал **WER ≈ 0** на 17 сэмплах; на телефонном тракте
-(8 кГц + G.711 µ-law) WER **не вырос** (0.024 против 0.032 на 16 кГц).
+Accuracy held up. Round-trip TTS to ASR gave WER close to zero on 17 samples. On a telephony
+path (8 kHz plus G.711 µ-law) the word error rate did not get worse: 0.024 against 0.032 at
+16 kHz. That was the good surprise of the project.
 
-### TTS — сравнение на одной фразе
+### TTS: seven engines, one keeper
 
-| Движок | Голоса | RTF | Лицензия |
-|---|---|---:|---|
-| **Silero v5** | xenia/aidar/baya/eugene | **0.015** | ❌ CC BY-NC-SA |
-| **Kokoro-82M RU** | masha/sveta/dima | **0.024–0.077** | openrail |
-| **Piper** | irina/denis/dmitri/ruslan | 0.13–0.28 | ✅ MIT |
-| TeraTTS | natasha/glados/girl_nice | 0.37–1.16 | — |
-| Qwen3-TTS 0.6B | serena/aiden/vivian/ono_anna | 3.1–6.5 | ✅ Apache-2.0 |
-| Qwen3-TTS 1.7B | те же | 3.1–8.0 | ✅ Apache-2.0 |
-| F5-TTS Russian | клонирование по образцу | ~0.6–0.9 | ❌ CC-BY-NC |
+This is where our expectations and reality disagreed most, so here is the blunt version.
 
-**Silero и Kokoro — самый быстрый класс (RTF < 0.08).** Silero быстрее TeraTTS в 25 раз
-и Qwen3-TTS в 200 раз. Но у Silero **некоммерческая лицензия** — для продукта это блокер,
-и Kokoro (openrail) — реальная замена с той же скоростью.
+**Only Silero v5 sounded good enough to keep.** We tried six others, listened to all of them
+on the same phrase, and none of them earned a place in the pipeline.
 
-### Голосовой агент целиком
+| Engine | Voices | RTF | License | Verdict |
+|---|---|---:|---|---|
+| **Silero v5** | xenia, aidar, baya, eugene | **0.015** | CC BY-NC-SA | **kept.** Fast, natural, no artefacts |
+| Kokoro-82M RU | masha, sveta, dima | 0.024–0.077 | openrail | fast, but the voice did not convince us |
+| Piper | irina, denis, dmitri, ruslan | 0.13–0.28 | MIT | audibly robotic |
+| TeraTTS | natasha, glados, girl_nice | 0.37–1.16 | — | slow and flat |
+| Qwen3-TTS 0.6B | serena, aiden, vivian, ono_anna | 3.1–6.5 | Apache-2.0 | best timbre, 3 to 6 times slower than realtime |
+| Qwen3-TTS 1.7B | same | 3.1–8.0 | Apache-2.0 | worse than 0.6B on time, no better on ear |
+| F5-TTS Russian | cloning from reference | 0.6–0.9 | CC-BY-NC | clone was unstable between phrases |
 
-Конвейер: браузер/Telegram → WebSocket PCM 16 кГц → GigaAM (GPU) → LLM → Silero → обратно.
+RTF is synthesis time divided by audio length, measured on one 5 to 8 second phrase. Silero
+and Kokoro ran on GPU, Piper and TeraTTS on CPU.
 
-| Метрика | Значение |
-|---|---:|
-| ASR | 90–130 мс |
-| TTFT (Qwen3-8B) | 19–112 мс |
-| первый чанк TTS | ~60–100 мс |
-| **до первого звука** | **395–537 мс** |
-| весь ход | 615–900 мс |
+The uncomfortable part: Silero is **CC BY-NC-SA**, so it is fine for a demo and not fine for
+a product. Kokoro is the only engine in the same speed class with a workable license, and we
+did not like how it sounded. That decision is still open.
 
-Эндпоинтинг (ожидание тишины) — 380 мс, при незаконченной фразе — 700 мс.
+### Voice agent end to end
 
-Параллельность (измерено на реальных одновременных ходах):
+Pipeline: browser or Telegram WebView sends 16 kHz PCM over a WebSocket in 32 ms frames, then
+VAD, GigaAM, the LLM, and Silero back out.
 
-| Конфигурация | Одновременных | Пропускная |
+| Metric | Qwen3-8B | Qwen3.5-9B, hybrid | MoE 30B |
+|---|---:|---:|---:|
+| ASR | 90–130 ms | 90–130 ms | 90–130 ms |
+| TTFT | 19–112 ms | 570–900 ms | 84–112 ms |
+| **time to first audio** | **395–537 ms** | 1494 ms | ~600 ms |
+| whole turn, 30 tokens | 615–900 ms | 1586 ms | 892–1643 ms |
+
+Endpointing waits 380 ms of silence, or 700 ms when the recognised text does not end with
+punctuation.
+
+Concurrency, measured with real simultaneous turns:
+
+| Setup | Concurrent | Throughput |
 |---|---:|---:|
-| 1 карта, 4 слота | 4 | 2.27 хода/с |
-| 2 карты, сплит по слоям, 8 слотов | 8 | 2.37 хода/с |
-| **2 независимых экземпляра, 8 слотов** | 8 | **3.37 хода/с** |
-| то же | 12 | **4.08 хода/с** |
+| 1 card, 4 slots | 4 | 2.27 turns/s |
+| 2 cards, layer split, 8 slots | 8 | 2.37 turns/s |
+| **2 separate instances, 8 slots** | 8 | **3.37 turns/s** |
+| same, pushed harder | 12 | **4.08 turns/s** |
 
-Два отдельных экземпляра модели на двух картах лучше, чем одна модель, разрезанная по
-слоям: +42% пропускной способности (активации не ходят через x1).
+Two independent model processes beat one model split across two cards by about 42%, because
+nothing has to cross the x1 link. At 12 concurrent conversations the CPU sat at 1.6 out of 4,
+so the limit is the GPU, not the processor.
 
 ---
 
-## Наши решения и что они дали
+## Things we built ourselves
 
-| Решение | Эффект |
+| What | What it gave |
 |---|---|
-| Патч open-драйвера по методу Yrun00 (compute-only, без GFX/MME/PCIe) | ×24 математика, ×9 prefill, ×20 диффузия |
-| **Плотная модель вместо гибридной** для голоса | TTFT 570 → **19–112 мс** |
-| `/apply-template` + `/completion` вместо `/v1/chat/completions` | **−560 мс** TTFT (в llama-server шаблон чата стоит полсекунды на 4-ядерном CPU) |
-| Свой нормализатор текста перед TTS (`num2words` + правила домена) | **1 мс** против 192–714 мс у runorm + правильные числа («2 500 ₽» → «две тысячи пятьсот рублей») |
-| ASR на CUDA + прокидывание `LD_LIBRARY_PATH` к библиотекам из pip-пакетов `nvidia-*` | 483 → **22 мс** (onnxruntime-gpu молча падал на CPU) |
-| ruaccent (ударения/ё) перед синтезом | корректные «за́мок/замо́к», ёфикация; 11–156 мс |
-| Kokoro-82M RU вместо Silero | та же скорость (RTF 0.077 против 0.133), но лицензия позволяет коммерческое использование |
-| Прогрев LLM при старте сервиса | первый пользовательский ход не ждёт 25–50 с загрузки |
-| Два экземпляра модели вместо сплита по слоям | +42% пропускной, ниже задержка |
-| `--parallel N` вместо `--parallel 1` | параллельные разговоры без очереди (было: 3 запроса = 1.9 с) |
-| Блокировка частот `nvidia-smi -lgc 1545` | −300 мс на холодном старте (не переживает ребут) |
-| Порог тишины 380/700 мс + требование 200–350 мс речи для перебивания | живой разговор без обрубаний и без ложных перебиваний |
-| Счётчик хода в аудиокадрах + сброс «заглушённого хода» | убран баг «текст есть, звука нет» |
+| Compute-only unlock patch, no GFX, MME or PCIe experiments | 24x math, 9x prefill, 20x diffusion |
+| **Dense model instead of hybrid for voice** | TTFT 570 ms to 19–112 ms |
+| `/apply-template` plus `/completion` instead of `/v1/chat/completions` | 560 ms off TTFT. Rendering the chat template on a 4-core CPU is expensive |
+| Text normaliser before TTS, `num2words` plus domain rules | 1 ms against 192–714 ms for runorm, and correct numbers |
+| ASR on CUDA, with `LD_LIBRARY_PATH` pointing at the pip `nvidia-*` libs | 483 ms to 22 ms |
+| ruaccent for stress and «ё» | correct «за́мок/замо́к», 11–156 ms |
+| Two model instances instead of a layer split | 42% more throughput, lower latency |
+| `--parallel N` instead of 1 | conversations stop queueing |
+| Warming the LLM when the service starts | the first turn does not wait 25 to 150 s |
+| `nvidia-smi -lgc 1545` | 300 ms off a cold TTFT |
+| Turn id in audio frames, and resetting the muted-turn flag | fixed the "text arrived, audio did not" bug |
+
+The normaliser is the one we would recommend to anyone running Russian TTS. Every off-the-shelf
+option we tried either mangled numbers or cost a fifth of a second per phrase:
+
+```
+"Заказ №1423, сумма 2 500 ₽, доставка 18:00"
+runorm:   «Заказ №тысяча четыреста двадцать три, сумма две пятьсот рублей»   (192–714 ms)
+ours:     «Заказ номер один четыре два три, сумма две тысячи пятьсот рублей»   (0.1–1.1 ms)
+```
+
+Code is in [scripts/text_normalize.py](scripts/text_normalize.py).
 
 ---
 
-## Что не сработало (и почему это полезно знать)
+## Dead ends
 
-| Попытка | Результат |
+| Attempt | What happened |
 |---|---|
-| **vLLM** | не поддерживает GGUF; AWQ-9B не влезает в 8 ГБ (bf16 lm_head 1.9 ГБ на словарь 248k); TP=2 через x1 зависает на захвате CUDA-графов |
-| **Inkling-2-Mini 26B** (Loop-архитектура) | **не делится по слоям** (одни и те же слои переиспользуются), `-sm row` на CUDA недоступен; с `--cpu-moe` загрузилась, но 2.4 t/s и TTFT 68–132 с |
-| **Qwen-Image-Edit 4-бит (diffusers)** | `device_map` принимает только строку `"balanced"`, а pre-quantized bnb кладёт всё на одну карту → OOM |
-| **Qwen-Image-Edit целиком** | работает только в Q2 (7.74 ГБ) + fp8-энкодер в RAM: **12.8 мин** на картинку |
-| **Zonos / XTTS / Chatterbox / MOSS** | у каждого свой torch/numpy; в общем окружении ломают друг друга (`torchvision::nms does not exist`), нужен venv на каждый |
-| **Gen2 на PCIe** | не достигается: карта заявляет максимум Gen1 (подтверждено и на нашем стенде, и в nvlight) |
-| Модели больше 20B в 4-бит | 11.6 ГБ весов при 8 ГБ VRAM — не влезают, а сплита по слоям в ComfyUI нет |
-| **Silero для продукта** | лицензия CC BY-NC-SA запрещает коммерческое использование |
-| Обучение своей TTS | отложено: нет записей (нужен 1 час чистой речи диктора); Kokoro-82M — единственная из быстрых, кто реально обучается на 8 ГБ |
+| vLLM | no GGUF support at all. An AWQ 9B does not fit 8 GB because the bf16 `lm_head` alone is 1.9 GB over a 248k vocab. TP=2 over x1 hangs on CUDA graph capture |
+| Inkling-2-Mini 26B | its loop architecture reuses the same layers, so there is nothing to split. `-sm row` is unsupported on CUDA. With `--cpu-moe` it loads and runs at 2.4 t/s with 68–132 s TTFT |
+| Qwen-Image-Edit, 4-bit diffusers | `device_map` accepts a string only. Pre-quantised bnb weights end up on one card and OOM |
+| Qwen-Image-Edit, full | only works as Q2 plus an fp8 encoder living in RAM. 12.8 minutes per image |
+| Zonos, XTTS, Chatterbox, MOSS | each pins its own torch and numpy. In one environment they break each other with `torchvision::nms does not exist` |
+| PCIe Gen2 | unreachable. The card reports Gen1 max, and nvlight closed the question experimentally too |
+| 20B+ models at 4-bit | 11.6 GB of weights against 8 GB of VRAM, and ComfyUI cannot split one model across cards |
+| Training our own TTS | postponed. We have no recordings, and you need about an hour of clean speech from one speaker |
 
 ---
 
-## Где узкие места и как ускорять
+## Where it hurts, and what helps
 
-### 1. PCIe x1 Gen1 (250 МБ/с) — влияет только на «холодные» операции
+Full list in [docs/03-optimization.md](docs/03-optimization.md). Ordered by how much it matters.
 
-| Что страдает | Цена |
-|---|---|
-| Загрузка модели | 5.3 ГБ ≈ 20 с, 6.9 ГБ ≈ 45 с, 13.3 ГБ ≈ 100 с |
-| Сплит модели по слоям (LLM) | −3% на генерации |
-| Сплит MoE по слоям | prefill падает в 9 раз (эксперты на разных картах) |
+**PCIe x1 Gen1 only hurts cold paths.** Model load: 5.3 GB takes about 20 s, 13.3 GB about
+100 s. Layer split costs 3% for a dense LLM but destroys MoE prefill, because experts end up
+on the far card. Anything that streams weights over the bus per step is a non-starter.
 
-Лечится только физикой: одна карта напрямую в x16 дала бы ~4 ГБ/с. Но **на CMP 70HX это
-не работает** — карта сама восстанавливает линк как x1 (vBIOS).
+**8 GB per card is the hard ceiling.** 20B+ at 4-bit does not fit, and there is no split in
+ComfyUI. The layout that worked: LLM on two cards, ASR plus TTS plus emotion on the third.
 
-### 2. VRAM: 8 ГБ на карту — главный ограничитель
+**The 4-core CPU is the real limit for interactive work.** Two parallel voice pipelines lose
+about 20%. With a MoE occupying both cards, CPU ASR degrades from 0.5 s to 6.9 s. An i7-3770K
+costs very little on LGA1155 and buys you 8 threads.
 
-- 20B+ модели в 4-бит (11.6 ГБ) не влезают, а сплита по слоям в ComfyUI нет.
-- Диффузия: SDXL-класс (6.9 ГБ fp16) — впритык, дальше только кванты.
-- Проверенная раскладка для трёх карт: **LLM на двух, ASR/TTS/эмоции на третьей**.
+**Software wins are bigger than hardware wins.** Prefix cache took TTFT from 570 ms to 84–112 ms
+on follow-up turns. Dense instead of hybrid saved 500 ms. `/apply-template` saved another 560 ms.
+None of that needed new hardware.
 
-### 3. CPU (4 ядра i5-3570) — узкое место всего интерактивного
-
-При двух параллельных голосовых пайплайнах теряется ~20%. При MoE на двух картах ASR на
-CPU деградирует с 0.5 с до 6.9 с. Апгрейд на i7-3770K (4C/8T, копейки на LGA1155) — самый
-дешёвый способ улучшить голосовой сценарий.
-
-### 4. Софт: где реально ускоряться
-
-| Приём | Ожидание |
-|---|---|
-| **Prefix cache** в llama-server (`--parallel N` + один слот на диалог) | TTFT с 570 → 84–112 мс на последующих ходах |
-| Кэш префикса в ComfyUI (одинаковый seed/промпт) | повторный запрос «мгновенно» — не путать с ускорением |
-| `-ctk/-ctv q8_0` | контекст вдвое дешевле по VRAM, на скорость почти не влияет |
-| `-fa on` | обязательно для длинного контекста |
-| KV-кэш q4_0 | ещё −50% памяти под контекст (ценой качества) |
-| Kokoro вместо Silero | та же скорость, легальная лицензия |
-| Прибить ядро (`apt-mark hold`) | иначе обновление ядра отвалит патченный модуль |
-
-### 5. Чего не хватает для коммерческого голосового агента
-
-- **Телефония**: SIP-транк или GSM-шлюз; тракт 8 кГц µ-law проверен — WER не растёт.
-- **Smart-turn** (модель определения конца фразы, как в Pipecat/LiveKit) — позволит
-  снизить паузу с 380 до ~150 мс без обрубаний.
-- **Карта 16–24 ГБ** для моделей 20B+ и для нормальной скорости Qwen-Image-Edit.
+What will not help, however tempting: putting the card in the x16 slot, chasing Gen2, vLLM,
+splitting diffusion models, or FSDP-style parallelism.
 
 ---
 
-## Стоит ли брать CMP 70HX
+## Buy or skip
 
-**Да, если:**
-- задача — дешёвая VRAM для локального инференса (8 ГБ × N за небольшие деньги);
-- вы готовы к ручной сборке драйвера и отключению Secure Boot;
-- нагрузка — LLM до 30B в квантах, диффузия SDXL-класса, ASR/TTS.
+Buy if you want cheap VRAM for quantised LLMs up to 30B, SDXL-class diffusion and speech, and
+you are comfortable building a kernel module and turning Secure Boot off.
 
-**Нет, если:**
-- нужна работа «из коробки» с гарантией;
-- нужны тензорные ядра уровня Ada (FP8), большие VRAM (20 ГБ+) или Gen4/Gen5 PCIe;
-- планируется обучение моделей — 30 SM и x1 шина делают это бессмысленным.
+Skip if you need 20 GB or more of VRAM, FP8, Gen4, working support, or plan to train anything.
+30 SM and a 250 MB/s bus make training pointless.
 
-**Соотношение цена/качество** у карты отличное именно в роли «много VRAM для инференса»:
-после разблокировки это уровень ~RTX 3070 в fp16-математике (30 SM против 48, но 608 ГБ/с),
-при цене майнинговой карты.
+After the unlock these cards land around RTX 3070 territory for fp16 math: 30 SM against 48,
+but 608 GB/s. At used mining card prices that is a good deal for inference and a bad deal for
+anything else.
 
 ---
 
-## Воспроизведение
-
-Пошагово: [docs/01-unlock.md](docs/01-unlock.md) (разблокировка + грабли) и
-[docs/04-hardware.md](docs/04-hardware.md) (сборка стенда, питание, райзеры).
-
-Быстрая проверка, что анлок работает:
+## Check whether a card is unlocked
 
 ```bash
-python3 -c "
-import torch,time
-a=torch.randn(4096,4096,device='cuda:0',dtype=torch.float16)
-b=torch.randn(4096,4096,device='cuda:0',dtype=torch.float16)
-[a@b for _ in range(5)]; torch.cuda.synchronize(0); t=time.time()
-[a@b for _ in range(15)]; torch.cuda.synchronize(0)
-print(2*4096**3/((time.time()-t)/15)/1e12, 'TFLOP/s')"
+python3 scripts/check_unlock.py
 ```
 
-`1.4` — карта залочена, `34+` — анлок применён.
+`~1.4 TFLOP/s` means still locked, `~34` means unlocked.
 
 ---
 
-## Структура репозитория
+## Repo layout
 
 ```
-README.md              этот отчёт (RU)
-README.en.md           English version
-docs/01-unlock.md      разблокировка: процедура, верификация, откат, грабли
-docs/02-benchmarks.md  все замеры с методологией
-docs/03-optimization.md узкие места и приёмы ускорения
-docs/04-hardware.md    стенд: плата, питание, райзеры, охлаждение
-docs/05-gotchas.md     проблемы и решения (Secure Boot, nouveau, порядок сервисов)
-scripts/               наши скрипты: нормализатор текста, бенч ASR, проверка анлока
-results/               сырые логи замеров
+README.md              this file
+README.ru.md           Russian version
+docs/01-unlock.md      unlock procedure, verification, rollback, pitfalls
+docs/02-benchmarks.md  all measurements and methodology
+docs/03-optimization.md bottlenecks and speed-up techniques
+docs/04-hardware.md    the rig: board, power, risers, cooling
+docs/05-gotchas.md     problems and how we fixed them
+scripts/               text normaliser, telephony ASR bench, unlock check
+results/               raw measurement logs
 ```
 
-## Лицензия и disclaimer
+Russian copies of the docs sit alongside as `*.ru.md`.
 
-Код в `scripts/` — MIT. Текст и таблицы — CC BY 4.0, ссылка на репозиторий обязательна.
+## License
 
-Разблокировка — **вмешательство в драйвер ядра**. VBIOS не прошивается, откат возможен
-(вернуть штатный модуль), но гарантий никто не даёт. Secure Boot придётся выключить.
-Всё на ваш риск.
+Code in `scripts/` is MIT. The text and tables are CC BY 4.0, link back if you reuse them.
 
-Мы не связаны с NVIDIA. CMP 70HX — оборудование, снятое с производства и продаваемое
-вторичным рынком; часть экземпляров приходит с залоченным compute (именно это мы и снимаем).
+Unlocking modifies a kernel driver. The VBIOS is not flashed and rollback works, but nobody
+guarantees anything. Secure Boot has to be off. Your hardware, your risk.
+
+We are not affiliated with NVIDIA. CMP 70HX is discontinued hardware from the secondary
+market, and some units ship with compute throttled, which is precisely what this removes.

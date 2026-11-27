@@ -1,100 +1,102 @@
-# Стенд: железо, питание, райзеры, охлаждение
+# The rig: parts, power, risers, cooling
 
-## Спецификация
+## Parts
 
-| Компонент | Модель / параметры |
+| Part | Model |
 |---|---|
-| Материнская плата | **ASUS P8Z77-V LX** (чипсет Intel Z77, 2012), ATX |
-| BIOS | **2501**, от 21.07.2014 |
-| CPU | **Intel Core i5-3570** — 4 ядра / 4 потока, 3.4 ГГц (Ivy Bridge, LGA1155) |
-| RAM | **16 ГБ DDR3** (в системе ~15 ГиБ — часть забирает iGPU) |
-| GPU | 3 × **NVIDIA CMP 70HX** — GA104, 8 ГБ GDDR6X, PCI `10de:248a`, subsystem `10de:248a`, VBIOS `94.04.5D.00.07` |
-| Подключение GPU | **USB-райзеры x1 → x16** в слоты PCIe x1 (`PCIEX1_1`, `PCIEX1_2`), третья карта также через райзер |
-| Питание GPU | **два дополнительных блока питания** на три карты, синхронизированных по старту (add2psu-реле), плюс основной БП на систему |
-| Диск 0 | SSD **Kingston SA400** 111.8 ГБ — система |
-| Диск 1 | HDD **HGST HTS545050A7E680** 465.8 ГБ — модели |
-| ОС | Ubuntu 24.04.5 LTS, ядро `6.8.0-151-generic` |
-| Вывод изображения | встроенное видео Intel (iGPU), HDMI. **У CMP видеовыходов нет** |
+| Motherboard | **ASUS P8Z77-V LX**, Intel Z77, 2012, ATX |
+| BIOS | **2501**, 21.07.2014 |
+| CPU | **Intel Core i5-3570**, 4 cores / 4 threads, 3.4 GHz, Ivy Bridge, LGA1155 |
+| RAM | **16 GB DDR3**, about 15 GiB visible, the iGPU reserves a slice |
+| GPUs | 3 × **NVIDIA CMP 70HX**, GA104, 8 GB GDDR6X, PCI `10de:248a`, subsystem `10de:248a`, VBIOS `94.04.5D.00.07` |
+| GPU connection | **USB x1 to x16 risers** in the PCIe x1 slots (`PCIEX1_1`, `PCIEX1_2`); the third card also on a riser |
+| GPU power | **two additional power supplies** for three cards, start-synced through an add2psu relay, plus the main PSU for the system |
+| Disk 0 | SSD **Kingston SA400** 111.8 GB, system |
+| Disk 1 | HDD **HGST HTS545050A7E680** 465.8 GB, models |
+| OS | Ubuntu 24.04.5 LTS, kernel `6.8.0-151-generic` |
+| Display | Intel integrated graphics over HDMI. **CMP cards have no video outputs** |
 
-## Слоты и шина
+## Slots and links
 
-| Слот | Электрика | Что подключено |
+| Slot | Electrical | What is plugged in |
 |---|---|---|
-| `PCIEX16_1` | x16 от CPU | свободен (проверяли карту напрямую — всё равно x1) |
-| `PCIEX16_2` | x4 от чипсета | свободен |
-| `PCIEX1_1` | x1 от чипсета | райзер → карта `06:00.0` |
-| `PCIEX1_2` | x1 от чипсета | райзер → карта `07:00.0` |
-| `PCI1..PCI3` | PCI 32-бит (legacy) | не используются |
+| `PCIEX16_1` | x16 from CPU | free. We tested a card here, it still came up x1 |
+| `PCIEX16_2` | x4 from chipset | free |
+| `PCIEX1_1` | x1 from chipset | riser, card `06:00.0` |
+| `PCIEX1_2` | x1 from chipset | riser, card `07:00.0` |
+| `PCI1` to `PCI3` | 32-bit PCI legacy | unused |
 
-Чипсет Z77 даёт 8 линий PCIe 2.0: x4 + x1 + x1 = 6, есть запас. Первый x16 питается
-16 линиями от CPU и от чипсета не зависит.
+Z77 provides eight PCIe 2.0 lanes for the chipset slots: x4 plus x1 plus x1 is six, so there is
+headroom. The first x16 slot is wired to the CPU and independent of the chipset.
 
-Фактический линк у всех карт: **2.5 GT/s × 1 = 250 МБ/с** (Gen1 x1).
+Every card ends up with **2.5 GT/s at width 1, which is 250 MB/s**:
 
 ```
 LnkCap: Speed 2.5GT/s, Width x16
 LnkSta: Speed 2.5GT/s, Width x1 (downgraded)
 ```
 
-## Питание
+## Power
 
-| Параметр | Значение |
+| Parameter | Value |
 |---|---|
-| Power cap карты | 220 Вт (default = max = 220), минимум 100 Вт |
-| Холостой ход | 55–64 Вт на карту (суммарно ~170 Вт на три) |
-| Под нагрузкой (LLM prefill) | 110–147 Вт на карту |
-| Под нагрузкой (диффузия) | 160–171 Вт на карту |
-| Пик, зафиксированный | 171 Вт (из 220) |
+| Power cap | 220 W, default and maximum both 220, minimum 100 |
+| Idle | 55–64 W per card, about 170 W for three |
+| Under LLM prefill | 110–147 W per card |
+| Under diffusion | 160–171 W per card |
+| Highest we saw | 171 W of 220 |
 
-Три карты под нагрузкой — до ~500 Вт по 12 В плюс система. Отсюда два дополнительных БП:
-основной кормит плату и диски, дополнительные — карты и райзеры, с синхронизацией старта.
+Three cards under load pull up to about 500 W on the 12 V rail, plus the system. That is why
+there are two extra PSUs: the original one feeds the board and disks, the other two feed the
+cards and risers, all started together.
 
-**Питание райзеров — только 6-pin PCIe напрямую с БП.** SATA→6-pin переходники рассчитаны
-на ~54 Вт и горят при 75 Вт нагрузки; для CMP-карт это классическая причина пожаров.
+**Riser power comes from 6-pin PCIe straight off a PSU.** SATA to 6-pin adapters are rated
+around 54 W and melt at 75 W, which is exactly the load a mining card puts on a riser. This is
+the most common way these builds catch fire.
 
-## Температуры
+## Temperatures
 
-| Режим | Температура GPU |
+| State | GPU temperature |
 |---|---|
-| Холостой ход | 36–39 °C |
-| LLM под нагрузкой | 44–47 °C |
-| Диффузия | 50 °C |
-| Лимиты карты | target 83 °C, max operating 93 °C, slowdown 95 °C, shutdown 98 °C |
+| Idle | 36–39 °C |
+| LLM under load | 44–47 °C |
+| Diffusion | 50 °C |
+| Card limits | target 83 °C, max operating 93 °C, slowdown 95 °C, shutdown 98 °C |
 
-Запас огромный: карты в открытом стенде с продувом даже под нагрузкой не доходят до 50 °C.
-Датчика температуры VRAM у CMP нет (`Memory Current Temp: N/A`) — косвенно судим по GPU.
+There is a lot of headroom. Even under sustained load the cards stay under 50 °C on an open
+frame with airflow. There is no VRAM temperature sensor on CMP (`Memory Current Temp: N/A`), so
+GPU temperature is the only signal you get.
 
-## BIOS: что нужно выставить
+## BIOS settings that matter
 
-| Настройка | Значение | Зачем |
+| Setting | Value | Why |
 |---|---|---|
-| Secure Boot → OS Type | **Other OS** | иначе `lockdown=integrity` блокирует разблокировку |
-| Primary Display | **IGFX** | у CMP нет видеовыходов — консоль на встроенном видео |
-| PCIe x1 / x16 Speed | Gen2 (или Auto) | стабильность с райзерами; Gen2 всё равно не поднимется |
-| Restore AC Power Loss | **Power On** | сервер сам поднимается после пропадания питания |
-| ErP Ready | Disabled | нужно питание на райзеры в выключенном состоянии |
-| CSM / Fast Boot | по вкусу | для Linux не критично |
+| Secure Boot, OS Type | **Other OS** | otherwise `lockdown=integrity` blocks the unlock |
+| Primary Display | **IGFX** | CMP has no video outputs, the console must live on the iGPU |
+| PCIe x1 and x16 speed | Gen2 or Auto | stability with risers. Gen2 will not train anyway |
+| Restore AC Power Loss | **Power On** | the server comes back by itself after a power cut |
+| ErP Ready | Disabled | risers need standby power |
+| CSM, Fast Boot | your call | not critical for Linux |
 
-`Above 4G Decoding` на Z77 **нет**, и он не нужен: BAR1 у CMP 70HX всего 64 МиБ,
-весь набор регионов ~112 МБ на карту (~340 МБ на три). Три карты размещаются ниже 4 ГБ
-без ошибок `BAR can't reserve`.
+Above 4G Decoding does not exist on Z77, and we do not need it: BAR1 on CMP 70HX is **64 MiB**,
+the full BAR set about 112 MB per card, roughly 340 MB for three. They fit below 4 GB with no
+`BAR can't reserve` messages.
 
-## Что бы изменили в сборке
+## What we would change
 
-| Что | Почему |
+| Change | Why |
 |---|---|
-| Радиаторы/вентиляторы на райзеры | 6-pin коннекторы греются, если карты держат 150 Вт+ часами |
-| Токовые клещи на 12 В райзеров | видно перекос по БП до того, как что-то сгорит |
-| CPU i7-3770K | +4 потока — главный дешёвый апгрейд для голосового сценария |
-| 32 ГБ DDR3 | подкачка энкодеров диффузии, CPU-MoE, кэши моделей |
-| SSD побольше | 13 ГБ модели грузятся через x1, но и с диска тоже; 112 ГБ быстро кончаются |
+| Heatsinks or fans on the risers | 6-pin connectors get hot when a card sits at 150 W for hours |
+| A clamp meter on the riser 12 V lines | you see an unbalanced PSU before something burns |
+| i7-3770K | 8 threads instead of 4, the cheapest real upgrade for voice |
+| 32 GB DDR3 | diffusion encoders in RAM, CPU-MoE, model caches |
+| A larger SSD | 13 GB models are fine over x1, but 112 GB fills up fast |
 
-## Про «переставить карту в x16»
+## About moving the card to the x16 slot
 
-Проверяли специально: карта, вставленная **напрямую** в `PCIEX16_1`, всё равно
-восстанавливает линк как **x1** (`LnkSta: Width x1`). Ограничение в vBIOS карты, а не в
-райзере и не в слоте. То есть возиться с перестановкой ради ширины линка бессмысленно —
-это меняет только длину кабеля.
+We tried it deliberately. A card inserted **directly** into `PCIEX16_1` still came up as **x1**
+(`LnkSta: Width x1`). The limitation is in the card's vBIOS, not the riser and not the slot, so
+rearranging cards only changes cable length.
 
-Единственное, что даёт x16 на других картах — ускорение первой загрузки модели
-(4 ГБ/с против 250 МБ/с). У нас недоступно.
+On other cards a x16 slot would at least speed up the first model load, 4 GB/s against
+250 MB/s. On CMP 70HX we cannot have that either.

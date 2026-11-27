@@ -1,140 +1,151 @@
-# Оптимизация: где узкие места и что реально помогает
+# Optimisation: where it hurts and what actually helps
 
-Все приёмы ниже проверены на этом стенде. Порядок — по величине эффекта.
+Everything below was measured on this rig. Ordered by how much it moved the needle.
 
-## 1. Модель должна быть плотной, а не гибридной (если нужен realtime)
+## 1. Pick a dense model, not a hybrid one
 
-Самая большая находка. Гибридные модели (Gated DeltaNet — Qwen3.5/3.6/3.8) в `llama-server`
-платят **фиксированные ~570 мс на запрос**, независимо от длины промпта:
+The single biggest finding. Hybrid models with Gated DeltaNet layers (the Qwen3.5, 3.6 and 3.8
+families) pay a **flat ~570 ms per request** in llama-server, regardless of prompt length:
 
-| модель | промпт | TTFT |
+| Model | Prompt | TTFT |
 |---|---|---:|
-| Qwen3.5-9B (гибрид) | 4 токена | 568 мс |
-| Qwen3.5-9B (гибрид) | 433 токена | 572 мс |
-| **Qwen3-8B (dense)** | 27 токенов | **108 мс** |
-| **Qwen3-8B (dense)** | 345 токенов | **258 мс** |
+| Qwen3.5-9B, hybrid | 4 tokens | 568 ms |
+| Qwen3.5-9B, hybrid | 433 tokens | 572 ms |
+| **Qwen3-8B, dense** | 27 tokens | **108 ms** |
+| **Qwen3-8B, dense** | 345 tokens | **258 ms** |
 
-Эффект в конвейере: первый звук 1494 мс → **537 мс**.
+In the pipeline this took time-to-first-audio from 1494 ms to **537 ms**.
 
-Вывод: для голоса — Qwen3-8B или MoE **Qwen3-30B-A3B** (стандартный attention). Гибридные
-Qwen3.5/3.6/3.8 — для текстовых каналов, где задержка не важна.
+So for voice: Qwen3-8B, or the MoE Qwen3-30B-A3B which also uses plain attention. Keep the
+hybrid models for text channels where nobody is waiting on the first token.
 
-## 2. `/apply-template` + `/completion` вместо `/v1/chat/completions`
+## 2. `/apply-template` plus `/completion`, not `/v1/chat/completions`
 
-Рендер chat-шаблона в llama-server на 4-ядерном CPU стоит **+560 мс на запрос**.
-Вызов `/apply-template` (кэшируется, 2–30 мс) отдаёт готовый промпт, а `/completion`
-не тратит на шаблон ничего.
+Rendering the chat template inside llama-server costs **560 ms per request** on a 4-core CPU.
+The `/apply-template` endpoint is cached and takes 2 to 30 ms, and `/completion` has no
+template work at all.
 
 ```python
 prompt = POST /apply-template {"messages": [...], "chat_template_kwargs": {"enable_thinking": False}}
 POST /completion {"prompt": prompt, "stream": true, "cache_prompt": true, ...}
 ```
 
-Это половина всего TTFT у плотных моделей.
+That is half of the TTFT on a dense model.
 
-## 3. Prefix cache: `--parallel` и стабильный префикс
+## 3. Prefix cache, and stable prompts
 
-- `--parallel N` (по числу одновременных диалогов) — иначе запросы встают в очередь:
-  3 одновременных при `--parallel 1` дали 979 / 1523 / **1934** мс вместо ~1.3–1.5 с.
-- `cache_prompt: true` и неизменный системный промпт: TTFT на последующих ходах
-  84–112 мс вместо 1090 мс (первый ход).
-- История диалога: 6 сообщений вместо 12 экономит ~140 токенов промпта. На MoE с медленным
-  префиллом (155 t/s) это заметно.
+- `--parallel N` sized to the number of simultaneous conversations. With `--parallel 1`, three
+  concurrent requests came back in 979, 1523 and 1934 ms instead of 1.3 to 1.5 s each.
+- `cache_prompt: true` with an unchanged system prompt: follow-up turns answer in 84 to 112 ms
+  instead of 1090 ms.
+- Trimming history from 12 messages to 6 saves about 140 prompt tokens. On a MoE with slow
+  prefill (155 t/s) that is visible.
 
-## 4. Два экземпляра модели вместо сплита по слоям
+## 4. Two model instances beat one model split across cards
 
-| Способ | Пропускная | 1-й звук при 8 разговорах |
+| Approach | Throughput | First audio at 8 concurrent |
 |---|---:|---:|
-| Сплит по слоям (`-sm layer -ts 1,1`) | 2.37 хода/с | 2.10 с |
-| **Два процесса на двух картах** | **3.37 хода/с** | 1.3–1.8 с |
+| Layer split, `-sm layer -ts 1,1` | 2.37 turns/s | 2.10 s |
+| **Two processes, one per card** | **3.37 turns/s** | 1.3–1.8 s |
 
-Причина — активации на границе раздела. Для LLM они маленькие (8 КБ на токен), но при
-батчинге и MoE набегает. Два независимых процесса вообще не пересекают x1.
+The reason is the link. Activations crossing a layer boundary are small for one token, but with
+batching and MoE routing the traffic adds up. Two processes never touch the link between cards.
 
-Как делать: два `llama-server` на разных портах, роунд-робин запросов на уровне приложения.
+Implementation: two `llama-server` instances on different ports, round-robin at the application
+level.
 
-## 5. ASR: обязательно на GPU, и обязательно проверить провайдера
+## 5. ASR has to run on the GPU, and you have to verify it does
 
-`onnxruntime-gpu` **молча отваливается на CPU**, если в `LD_LIBRARY_PATH` нет библиотек
-из pip-пакетов `nvidia-*`:
+`onnxruntime-gpu` falls back to CPU **silently** when `LD_LIBRARY_PATH` does not include the
+libraries shipped in the pip `nvidia-*` packages:
 
 ```
-Failed to load library libonnxruntime_providers_cuda.so: libcublasLt.so.12: cannot open shared object file
+Failed to load library libonnxruntime_providers_cuda.so:
+libcublasLt.so.12: cannot open shared object file
 ```
 
-Правильный юнит:
+The unit needs:
 
 ```ini
 Environment=LD_LIBRARY_PATH=/path/venv/lib/python3.12/site-packages/nvidia/cublas/lib:…/nvidia/cudnn/lib:…/nvidia/cuda_runtime/lib
 ```
 
-Эффект: **483 мс → 22 мс** на 7.7 с речи. Плюс версия onnxruntime привязана к CUDA:
-1.32 требует CUDA 13, 1.22 — CUDA 12.
+Effect: **483 ms to 22 ms** on 7.7 seconds of speech. Also mind the version pairing:
+onnxruntime-gpu 1.32 wants CUDA 13, 1.22 wants CUDA 12.
 
-## 6. Текст перед TTS: свой нормализатор, а не готовые
+## 6. Normalise the text yourself
 
-`runorm` на 4-ядерном CPU: **192–714 мс** на фразу и ошибки в числах
-(«2 500 ₽» → «две пятьсот рублей»). Свой нормализатор на `num2words` + правила домена:
-**0.1–1.1 мс** и правильный результат («две тысячи пятьсот рублей», «номер один четыре
-два три», «семь девять один два три…» для телефонов, даты в родительном падеже).
+`runorm`, the obvious choice, costs **192 to 714 ms per phrase** on our CPU and gets numbers
+wrong. A small normaliser built on `num2words` plus domain rules runs in **0.1 to 1.1 ms** and
+produces what we actually want:
 
-Скрипт: [`scripts/text_normalize.py`](../scripts/text_normalize.py).
+| Input | runorm | ours |
+|---|---|---|
+| «2 500 ₽» | «две пятьсот рублей» | «две тысячи пятьсот рублей» |
+| «12 990 рублей» | «двенадцать девятьсот девяносто» | «двенадцать тысяч девятьсот девяносто» |
+| «+7 912 345-67-89» | «плюс семь девятьсот двенадцать…» | digits, one by one |
+| «№ 42-Б» | «три сорок два б» | «номер сорок два бэ» |
 
-Плюс **ruaccent** для ударений и «ё»: 11–156 мс, снимает «замо́к/за́мок».
+Script: [scripts/text_normalize.py](../scripts/text_normalize.py). Add ruaccent for stress and
+«ё» before synthesis. It costs 11 to 156 ms and fixes «замо́к» against «за́мок».
 
-## 7. TTS: скорость решает не качество, а архитектура
+## 7. TTS speed is an architectural property, not a tuning knob
 
-| Движок | RTF | Почему |
+| Engine | RTF | Why |
 |---|---:|---|
-| Silero v5 / Kokoro-82M | **0.015–0.077** | ~100M параметров, VITS-подобные |
+| Silero v5, Kokoro-82M | 0.015–0.077 | about 100M parameters, VITS-like |
 | Piper | 0.13–0.28 | CPU, ONNX |
-| Qwen3-TTS 0.6B | 3.1–6.5 | autoregressive + 12 Гц токенайзер |
-| Твой Qwen3-TTS 1.7B | 3.1–8.0 | то же, крупнее |
+| Qwen3-TTS 0.6B | 3.1–6.5 | autoregressive with a 12 Hz tokenizer |
+| Qwen3-TTS 1.7B | 3.1–8.0 | same, larger |
 
-Для realtime нужен RTF < 0.3. Qwen3-TTS не поедет без flash-attn и оптимизации; для него
-правильное применение — предгенерация фраз (приветствия, шаблоны).
+For realtime you need RTF below 0.3. Qwen3-TTS will not get there without flash-attn and a
+faster CPU, so its honest use is pre-generating fixed phrases: greetings, confirmations,
+templates. In our listening tests it was also the only engine whose timbre we liked, which
+makes the licensing question awkward, since Silero is non-commercial and Kokoro did not
+convince us.
 
-## 8. ComfyUI: не всякая «оптимизация» помогает
+## 8. ComfyUI: not every recommended flag helps
 
-| Флаг | Эффект на 1024²/25 шагов |
+| Flag | 1024², 25 steps |
 |---|---:|
-| default | 54.1 с |
-| `--use-pytorch-cross-attention` | 53.1 с |
-| `--fast` | **105.2 с** (хуже в 2 раза) |
-| `--use-split-cross-attention` | **191.3 с** (хуже в 3.6 раза) |
+| default | 54.1 s |
+| `--use-pytorch-cross-attention` | 53.1 s |
+| `--fast` | **105.2 s** |
+| `--use-split-cross-attention` | **191.3 s** |
 
-Также: ComfyUI кеширует идентичные задачи — при замерах обязательно менять seed, иначе
-«второй прогон за 1 с» — это кэш, а не ускорение.
+Also: ComfyUI caches identical jobs. Change the seed between runs, or you will measure the
+cache and conclude the card got ten times faster.
 
-## 9. Мелочи, которые дают десятки миллисекунд
+## 9. Small things that add up to hundreds of milliseconds
 
-| Приём | Эффект |
+| Trick | Effect |
 |---|---|
-| `nvidia-smi -lgc 1545` | −300 мс на холодном TTFT (P-state разгон), не переживает ребут |
-| Прогрев LLM при старте сервиса | первый ход не ждёт 25–150 с загрузки |
-| `-fa on` + `-ctk/-ctv q8_0` | контекст вдвое дешевле, скорость не страдает |
-| KV q4_0 | ещё −50% памяти (ценой качества) |
-| Эндпоинтинг 380/700 мс | 380 — если фраза закончена, 700 — если нет; снижает обрубания |
-| Перебивание: 200–350 мс речи и порог выше шума | без этого эхо динамика глушит ответ |
-| `apt-mark hold` на ядро | иначе обновление отвалит патченный модуль |
+| `nvidia-smi -lgc 1545` | about 300 ms off a cold TTFT, lost on reboot |
+| Warm the LLM when the service starts | first turn does not wait 25 to 150 s |
+| `-fa on` with `-ctk/-ctv q8_0` | half the VRAM for context, no speed loss |
+| KV cache at q4_0 | another 50% of context memory, at some quality cost |
+| Endpointing at 380 ms, 700 ms mid-sentence | fewer false cut-offs |
+| Barge-in needs 200 to 350 ms of speech, above the noise floor | otherwise speaker echo kills the reply |
+| `apt-mark hold` on the kernel | otherwise an update drops the patched module |
 
-## 10. Что НЕ поможет на этой карте
+## 10. What will not help on this card
 
-- **Установка карты в x16.** Карта сама восстанавливает линк как x1 (vBIOS) — проверено:
-  в слоте x16 `LnkSta: 2.5GT/s, x1`.
-- **PCIe Gen2.** В проекте nvlight серия экспериментов закрыла вопрос отрицательно;
-  на нашей карте `Device Max: 1` — Gen2 не заявляется.
-- **vLLM.** Не поддерживает GGUF; AWQ-9B не влезает в 8 ГБ (bf16 lm_head 1.9 ГБ на словарь
-  248k); TP=2 через x1 зависает на захвате CUDA-графов.
-- **Сплит большой модели по слоям в ComfyUI.** Не поддерживается вообще (только
-  `--lowvram` с подкачкой блоков, а это x1 → минуты на шаг).
-- **FSDP / sequence-parallel (xDiT).** Требуют NVLink/RoCE-класса; на x1 Gen1 бесполезны.
+- **Putting the card in the x16 slot.** It still trains at x1. Verified: `LnkSta: 2.5GT/s, x1`
+  in a x16 slot.
+- **Chasing PCIe Gen2.** nvlight closed this experimentally, and our card reports
+  `Device Max: 1`.
+- **vLLM.** No GGUF support. An AWQ 9B does not fit in 8 GB because the bf16 `lm_head` alone is
+  1.9 GB over a 248k vocabulary. TP=2 over x1 hangs at CUDA graph capture.
+- **Layer splitting a big diffusion model in ComfyUI.** Not supported. The only option is
+  `--lowvram`, which streams blocks over the same 250 MB/s bus, so minutes per step.
+- **FSDP or sequence parallelism, xDiT and friends.** They need NVLink-class interconnect.
 
-## 11. Порядок апгрейдов по цене/эффекту
+## 11. Upgrade order, by value for money
 
-1. **CPU** i5-3570 → i7-3770K (4C/8T): дешевле всего для голосового сценария, снимает
-   конкуренцию ASR/TTS с LLM.
-2. **RAM** 16 → 32 ГБ: нужна для подкачки энкодеров/квантованных моделей и для CPU-MoE.
-3. **Третья карта** уже есть; четвёртая упрётся в слоты и питание, но не в софт.
-4. **Карта 16–24 ГБ** (RTX 4090/5090, A6000) — единственный способ нормально работать с
-   20B+ диффузией и большими MoE. CMP-карты остаются «много VRAM для квантов».
+1. **CPU**, i5-3570 to i7-3770K (4C/8T). Cheapest win for the voice scenario, stops ASR and TTS
+   competing with the LLM for four threads.
+2. **RAM**, 16 to 32 GB. Needed for diffusion encoders in RAM, CPU-MoE, and model caches.
+3. **A fourth card**: possible on this board, but you run out of slots and power before you run
+   out of software options.
+4. **A 16 to 24 GB card** (RTX 4090 or 5090, A6000). The only way to work comfortably with 20B+
+   diffusion models and large MoE. The CMP cards remain "a lot of VRAM for quantised models".
