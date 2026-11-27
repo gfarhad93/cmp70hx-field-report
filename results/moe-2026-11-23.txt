@@ -1,0 +1,27 @@
+MoE test: Qwen3.6-35B-A3B-UD-IQ3_XXS (12.29 GiB, 34.66B total / ~3B active)
+Arch: 40 layers (10 full-attn / 4), hidden 2048, 16 heads / 2 KV heads, head_dim 256,
+      256 experts x 8 active + shared expert, max ctx 262144
+llama.cpp b12648 cuda-12.8, 2x CMP 70HX unlocked, -sm layer -ts 1/1 -ngl 99
+Driver 610.43.03, both cards 34.5 TFLOP/s fp16
+
+throughput (-fa on, KV q8_0):
+  pp512   1549 t/s
+  pp2048  2066 t/s
+  pp4096  2133 t/s
+  tg128   57.8 t/s
+  (compare 9B dense: pp512 1581, tg 51.6 -> MoE +12% gen, -2% prefill)
+
+VRAM / power:
+  ctx 32768: 6878 + 6750 MiB, ~110 W each, 44-45 C, util 99/82%
+  ctx 8192:  6636 + 6508 MiB -> free 1206 / 1334 MiB per card
+
+llama-server latency (measured):
+  fixed per-request cost ~0.57 s (independent of prompt length, both 9B and MoE,
+    with/without -fa, KV quant, cudaMallocAsync graphs disabled -> persists)
+  marginal prefill ~1.16k t/s (9B, 219 tok prompt: 489 ms incl. fixed cost)
+  generation 51-54 t/s
+  --parallel 1 serializes (2 concurrent -> 1.73 s TTFT each)
+
+Realistic voice-style turn (MoE, chat endpoint, thinking disabled):
+  TTFT 1.11-1.37 s, total 1.66-1.87 s, 26-35 tokens, 51-54 t/s
+  Russian output natural, no <think> leakage

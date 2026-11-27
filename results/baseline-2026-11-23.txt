@@ -1,0 +1,26 @@
+Baseline: CMP 70HX (locked), driver 580.178.04, kernel 6.8.0-151, llama.cpp b12648 cuda-12.8
+Date: 2026-11-23
+
+Qwen3.5-9B-Q4_K_M (5.28 GiB, 8.95B), single GPU (CUDA0), -ngl 99
+  pp512   173.33 t/s
+  pp2048  171.60 t/s
+  pp4096  168.69 t/s
+  pp8192  163.09 t/s
+  tg128    15.01 t/s
+  tg128 @ d4096  14.82 t/s
+  two-GPU layer split: pp512 168.61, tg128 14.97  (-3%)
+  peak power 80.8 W, temp 40 C, 1545 MHz
+  ctx fit (KV q8_0, fa on): 32K=5829MiB, 64K=6533MiB, 96K=7237MiB, 128K=OOM
+
+Qwen3.5-4B-Q4_0 (2.40 GiB, 4.21B), single GPU, -ngl 99 -fa 1 -ctk/-ctv q8_0
+  pp512   313.76 t/s
+  pp9650  275.01 t/s
+  tg128    34.54 t/s
+  peak power 67.8 W, temp 35 C
+  ctx fit: 128K=5683MiB, 256K=OOM
+
+Diffusion baseline (locked GPU1, driver 580.178.04, ComfyUI, SDXL base 1.0 fp16):
+  1024x1024, 25 steps, euler/normal, cfg 7: wall 285.37 s
+  peak VRAM 7583 MiB, power 73 W, temp 40 C, clocks 1545 MHz
+Matmul (torch 2.11 cu128, locked): fp16 1.40 TFLOP/s, bf16 1.40, fp32 0.37  (4096^3)
+SM count reported by torch: 30  (=> 3840 CUDA cores, matches community reports)

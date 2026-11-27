@@ -1,0 +1,42 @@
+CMP 70HX unlock - measured results (2026-11-23, test rig)
+Driver: 610.43.03 open (NVIDIA .run), module signed with local MOK, Secure Boot OFF, lockdown none
+Unlock: Yrun00 cmp70hx kit v0.2.6, compute-only (no GFX/MME/PCIe), both cards, per-BDF gated
+Persistence: cmp70hx-unlock.service (systemd, enabled); status --verify = success after reboot
+
+=== SM count / matmul (torch 2.11.0+cu128, 4096^3) ===
+                        locked      unlocked    x
+SM                        30          30         -
+fp16 TFLOP/s              1.40        34.52      24.6
+bf16 TFLOP/s              1.40        37.75      27.0
+cudnn conv3x3 320ch@128    -           32.01      -      (unlocked)
+
+=== LLM: Qwen3.5-9B-Q4_K_M (5.28 GiB), llama.cpp b12648 cuda-12.8, -ngl 99, 1 card ===
+                        locked      unlocked    x
+pp512, t/s                173.33      1580.76     9.1
+pp4096, t/s               168.69      1546.95     9.2
+tg128, t/s                 15.01        51.55     3.4
+peak power, W              80.8       146.9       1.8
+(two-card split for 9B is pointless: model fits one card)
+
+=== LLM: Qwen3.5-4B-Q4_0 (2.40 GiB), -fa on, KV q8_0 ===
+pp512, t/s                313.76      2703.46     8.6
+tg128, t/s                 34.54        71.25     2.1
+
+=== Diffusion: SDXL base 1.0 fp16, ComfyUI, 1024x1024, 25 steps, euler/normal, cfg 7 ===
+                            locked       unlocked    x
+cold (incl 6.9GB load), s   285.4/290.6  58.2/60.1    5.0
+warm, s                     ~245 (est)   14.0-18.0    17
+512x512 warm, s             -            5.3-6.0      -
+peak VRAM, MiB              7583         7060         -
+peak power, W               72           160-171      -
+temp, C                     40           50           -
+
+=== Diffusion attention/settings variants (1024x1024, 25 steps, cold) ===
+default                     54.11 s      (best)
+--use-pytorch-cross-attention 53.11 s    (best, equal)
+--fast (+fp16 accum)        105.17 s     (2x worse - do not use)
+--use-split-cross-attention 191.27 s     (3.6x worse - do not use)
+
+=== Parallel: 2 ComfyUI instances, one per card (both unlocked), 1024x1024/25 warm ===
+single GPU1 alone: 14.0 s
+concurrent GPU1+GPU0: 19.03 s and 22.03 s  -> ~5.5 images/min vs ~4.3 single

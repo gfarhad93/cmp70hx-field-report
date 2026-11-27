@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.gguf
+*.safetensors
+*.log
+*.wav
+*.png
+.DS_Store
